@@ -122,4 +122,147 @@ export const QUICK_EMOJIS = [
   "🔥",
 ];
 
+export function formatMediaDuration(sec) {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const mins = Math.floor(safe / 60);
+  const rem = Math.floor(safe % 60);
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+export function formatMessagePreview(message) {
+  if (!message) return { text: "", kind: "empty" };
+  if (message.deletedAt) return { text: "Message deleted", kind: "deleted" };
+  if (message.text) return { text: message.text, kind: "text" };
+  const media = message.media;
+  if (media) {
+    if (media.mime?.startsWith("video/")) {
+      return { text: "Sent a video", kind: "video" };
+    }
+    if (media.mime?.startsWith("image/")) {
+      return { text: "Sent a photo", kind: "image" };
+    }
+    if (media.mime?.startsWith("audio/") || media.category === "voice") {
+      return { text: "Sent a voice note", kind: "voice" };
+    }
+    return { text: "Sent a document", kind: "file" };
+  }
+  return { text: "Attachment", kind: "file" };
+}
+
+export function isPdfMedia(media) {
+  if (!media) return false;
+  return (
+    Boolean(media.mime?.toLowerCase().includes("pdf")) ||
+    media.format?.toLowerCase() === "pdf" ||
+    /\.pdf$/i.test(media.filename || "")
+  );
+}
+
+export function isDocumentMedia(media) {
+  if (!media) return false;
+  if (media.mime?.startsWith("image/")) return false;
+  if (media.mime?.startsWith("video/")) return false;
+  if (media.mime?.startsWith("audio/") || media.category === "voice")
+    return false;
+  return true;
+}
+
+export function fileExtLabel(media) {
+  if (isPdfMedia(media)) return "PDF";
+  const fromName = (media?.filename || "").split(".").pop();
+  if (fromName && fromName !== media?.filename && fromName.length <= 6) {
+    return fromName.toUpperCase();
+  }
+  if (media?.format && media.format.length <= 6) {
+    return media.format.toUpperCase();
+  }
+  return "FILE";
+}
+
+export function formatFileSize(bytes) {
+  const safe = Number(bytes);
+  if (!Number.isFinite(safe) || safe <= 0) return "";
+  if (safe < 1024) return `${safe} B`;
+  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(0)} KB`;
+  if (safe < 1024 * 1024 * 1024) return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(safe / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+const MUTE_STORAGE_KEY = "kit_muted_until";
+
+export function readMuteMap() {
+  try {
+    const raw = localStorage.getItem(MUTE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function setConversationMuteUntil(convoId, value) {
+  if (!convoId) return;
+  try {
+    const map = readMuteMap();
+    if (value === null || value === undefined) delete map[convoId];
+    else map[convoId] = value;
+    localStorage.setItem(MUTE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getConversationMuteUntil(convoId) {
+  if (!convoId) return null;
+  const map = readMuteMap();
+  return map[convoId] ?? null;
+}
+
+export function isConversationMutedById(convoId, serverMuted = false) {
+  if (!convoId) return Boolean(serverMuted);
+  const stored = getConversationMuteUntil(convoId);
+  if (stored === "always") return true;
+  if (typeof stored === "number") {
+    if (Date.now() < stored) return true;
+    setConversationMuteUntil(convoId, null);
+    return false;
+  }
+  return Boolean(serverMuted);
+}
+
+export function isConversationMuted(conv) {
+  return isConversationMutedById(conv?._id, conv?.settings?.muted);
+}
+
+export function formatMuteTooltip(convoId, serverMuted = false) {
+  if (!isConversationMutedById(convoId, serverMuted)) return "";
+  const stored = getConversationMuteUntil(convoId);
+  if (typeof stored === "number" && Date.now() < stored) {
+    const time = new Date(stored).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return `Muted until ${time}`;
+  }
+  return "Muted";
+}
+
+export function findExpiredMuteIds(conversations = []) {
+  const map = readMuteMap();
+  const now = Date.now();
+  const expired = [];
+  for (const [convoId, value] of Object.entries(map)) {
+    if (typeof value === "number" && now >= value) {
+      expired.push(convoId);
+    }
+  }
+  for (const conv of conversations) {
+    if (conv?.settings?.muted && typeof map[conv._id] === "number" && now >= map[conv._id]) {
+      if (!expired.includes(conv._id)) expired.push(conv._id);
+    }
+  }
+  return expired;
+}
+
 export const REACTION_EMOJIS = ["❤️", "👍", "😂", "🎉", "😢"];

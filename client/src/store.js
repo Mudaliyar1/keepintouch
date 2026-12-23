@@ -61,6 +61,7 @@ const slice = createSlice({
     theme: localStorage.getItem("kit-theme") || "system",
     toast: "",
     settings: {},
+    localNotifications: [],
   },
   reducers: {
     session(state, action) {
@@ -100,11 +101,34 @@ const slice = createSlice({
     settings(state, action) {
       state.settings = action.payload;
     },
+    addLocalNotification(state, action) {
+      const item = action.payload;
+      if (!item?._id) return;
+      if (state.localNotifications.some((row) => row._id === item._id)) return;
+      state.localNotifications = [item, ...state.localNotifications].slice(
+        0,
+        30,
+      );
+    },
+    markLocalNotificationsRead(state) {
+      const now = new Date().toISOString();
+      state.localNotifications = state.localNotifications.map((row) =>
+        row.readAt ? row : { ...row, readAt: now },
+      );
+    },
   },
 });
 
-export const { session, offlineReady, profile, theme, toast, settings } =
-  slice.actions;
+export const {
+  session,
+  offlineReady,
+  profile,
+  theme,
+  toast,
+  settings,
+  addLocalNotification,
+  markLocalNotificationsRead,
+} = slice.actions;
 export const store = configureStore({ reducer: slice.reducer });
 const API_ORIGIN = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 const SOCKET_ORIGIN = (

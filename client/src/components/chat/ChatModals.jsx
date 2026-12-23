@@ -513,7 +513,14 @@ export function ChatModals({
                 type="button"
                 className="person-button"
                 key={row._id}
-                onClick={() => onForward(row._id, modal.message._id)}
+                onClick={() =>
+                  onForward(
+                    row._id,
+                    modal.messageIds?.length
+                      ? modal.messageIds
+                      : modal.message._id,
+                  )
+                }
               >
                 <Avatar person={row.peer || row} size={38} />
                 <strong>{nameOf(row)}</strong>

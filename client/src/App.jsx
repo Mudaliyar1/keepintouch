@@ -7,6 +7,7 @@ import { X } from "lucide-react";
 import { applyAppUpdate } from "./services/appUpdates";
 import "./updates.css";
 import { Busy, ThemeManager, Toast } from "./components/common";
+import { isConversationMutedById } from "./components/chat/chatUtils";
 import { CallsProvider } from "./components/Calls";
 import {
   PublicLayout,
@@ -247,6 +248,8 @@ function Runtime() {
     };
     const notify = (notice) => {
       if (notice.kind === "calls") return;
+      const convoMatch = notice.link?.match(/^\/app\/chats\/([^/?#]+)/);
+      if (convoMatch && isConversationMutedById(convoMatch[1], false)) return;
       if (
         !document.hidden &&
         notice.link &&

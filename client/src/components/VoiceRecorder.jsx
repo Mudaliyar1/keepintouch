@@ -1,129 +1,511 @@
-import React, { useRef, useState, useEffect } from "react";
-import { Mic, Square, X, Send } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Mic, Pause, Play, Send, Square, Trash2 } from "lucide-react";
+import { motion } from "framer-motion";
 import { showError } from "../store";
-export function VoiceRecorder({ send, disabled, lavender = false }) {
+
+const BAR_COUNT = 22;
+
+function formatTime(totalSeconds) {
+  const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? totalSeconds : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function resampleBars(samples, count = BAR_COUNT) {
+  if (!samples || samples.length === 0) {
+    return Array.from({ length: count }, (_, i) => {
+      const wave = 0.36 + 0.38 * Math.abs(Math.sin(i * 0.62 + 0.4));
+      return Math.min(0.95, Math.max(0.2, wave));
+    });
+  }
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    const start = Math.floor((i * samples.length) / count);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * samples.length) / count));
+    let sum = 0;
+    for (let j = start; j < end; j += 1) sum += samples[j] || 0;
+    out.push(Math.min(1, Math.max(0.18, sum / (end - start))));
+  }
+  return out;
+}
+
+export function VoiceRecorder({
+  send,
+  disabled,
+  lavender = false,
+  onActiveChange,
+}) {
   const recorder = useRef(null);
   const stream = useRef(null);
   const chunks = useRef([]);
   const cancelled = useRef(false);
+  const sendOnStop = useRef(false);
+  const audioCtxRef = useRef(null);
+  const analyserRef = useRef(null);
+  const rafRef = useRef(null);
+  const barRefs = useRef([]);
+  const recordedSamplesRef = useRef([]);
+  const lastSampleAtRef = useRef(0);
+  const previewAudioRef = useRef(null);
+  const mountedRef = useRef(true);
+
   const [file, setFile] = useState(null);
   const [url, setUrl] = useState("");
   const [recording, setRecording] = useState(false);
+  const [sending, setSending] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [previewCurrent, setPreviewCurrent] = useState(0);
+  const [previewDuration, setPreviewDuration] = useState(0);
+  const [waveBars, setWaveBars] = useState(() => resampleBars([], BAR_COUNT));
+
+  const isActive = recording || Boolean(file) || sending;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    onActiveChange?.(isActive);
+  }, [isActive, onActiveChange]);
+
+  useEffect(() => () => onActiveChange?.(false), [onActiveChange]);
+
+  const stopMeter = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    analyserRef.current = null;
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+  }, []);
+
+  const stopTracks = useCallback(() => {
+    stream.current?.getTracks().forEach((track) => track.stop());
+    stream.current = null;
+  }, []);
+
   useEffect(() => {
     if (!recording) return;
     const id = setInterval(() => setElapsed((value) => value + 1), 1000);
     return () => clearInterval(id);
   }, [recording]);
+
   useEffect(
     () => () => {
-      stream.current?.getTracks().forEach((track) => track.stop());
+      stopMeter();
+      stopTracks();
     },
-    [],
+    [stopMeter, stopTracks],
   );
+
   useEffect(() => {
     if (!file) {
       setUrl("");
+      setPreviewPlaying(false);
+      setPreviewCurrent(0);
+      setPreviewDuration(0);
       return;
     }
     const value = URL.createObjectURL(file);
     setUrl(value);
     return () => URL.revokeObjectURL(value);
   }, [file]);
-  async function start() {
+
+  const startMeter = useCallback((mediaStream) => {
+    recordedSamplesRef.current = [];
+    lastSampleAtRef.current = 0;
+
+    let freqData = null;
     try {
-      stream.current = await navigator.mediaDevices.getUserMedia({
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaStreamSource(mediaStream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        analyser.smoothingTimeConstant = 0.72;
+        source.connect(analyser);
+        audioCtxRef.current = ctx;
+        analyserRef.current = analyser;
+        freqData = new Uint8Array(analyser.frequencyBinCount);
+      }
+    } catch {
+      analyserRef.current = null;
+    }
+
+    const tick = (now) => {
+      const analyser = analyserRef.current;
+      let energy = 0;
+
+      if (analyser && freqData) {
+        analyser.getByteFrequencyData(freqData);
+        let total = 0;
+        for (let i = 0; i < freqData.length; i += 1) total += freqData[i];
+        energy = total / (freqData.length * 255);
+      }
+
+      for (let i = 0; i < BAR_COUNT; i += 1) {
+        const el = barRefs.current[i];
+        if (!el) continue;
+        let level;
+        if (analyser && freqData && energy > 0.015) {
+          const bin = Math.min(
+            freqData.length - 1,
+            Math.floor((i * Math.min(freqData.length, 20)) / BAR_COUNT),
+          );
+          const raw = freqData[bin] / 255;
+          const shimmer = 0.08 * Math.sin(now * 0.008 + i * 0.9);
+          level = Math.min(1, Math.max(0.18, raw * 1.15 + shimmer));
+        } else {
+          // Gentle fallback animation when mic is quiet or AudioContext unavailable
+          level =
+            0.22 +
+            0.42 *
+              Math.abs(Math.sin(now * 0.0055 + i * 0.45)) *
+              (0.65 + 0.35 * Math.cos(now * 0.002 + i * 0.2));
+        }
+        el.style.transform = `scaleY(${level.toFixed(3)})`;
+      }
+
+      if (now - lastSampleAtRef.current > 85) {
+        lastSampleAtRef.current = now;
+        const sample =
+          energy > 0.015
+            ? Math.min(1, Math.max(0.2, energy * 2.1))
+            : 0.26 + 0.28 * Math.abs(Math.sin(now * 0.004));
+        if (recordedSamplesRef.current.length < 400) {
+          recordedSamplesRef.current.push(sample);
+        }
+      }
+
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+  }, []);
+
+  const uploadFile = useCallback(
+    async (voiceFile) => {
+      if (!voiceFile || sending) return;
+      setSending(true);
+      try {
+        await send(voiceFile, "voice");
+        if (mountedRef.current) {
+          setFile(null);
+          setElapsed(0);
+        }
+      } catch (err) {
+        showError(err);
+      } finally {
+        if (mountedRef.current) setSending(false);
+      }
+    },
+    [send, sending],
+  );
+
+  async function start() {
+    if (disabled || recording) return;
+    try {
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: true,
       });
+      stream.current = mediaStream;
       const mime = [
         "audio/webm;codecs=opus",
         "audio/ogg;codecs=opus",
         "audio/mp4",
       ].find((value) => MediaRecorder.isTypeSupported(value));
       recorder.current = new MediaRecorder(
-        stream.current,
+        mediaStream,
         mime ? { mimeType: mime } : {},
       );
       chunks.current = [];
       cancelled.current = false;
-      recorder.current.ondataavailable = (event) =>
-        chunks.current.push(event.data);
-      recorder.current.onstop = () => {
-        stream.current.getTracks().forEach((track) => track.stop());
-        if (!cancelled.current) {
-          const type = recorder.current.mimeType;
-          const ext = type.includes("mp4")
-            ? "m4a"
-            : type.includes("ogg")
-              ? "ogg"
-              : "webm";
-          setFile(
-            new File(chunks.current, `voice-${Date.now()}.${ext}`, { type }),
-          );
-        }
-        setRecording(false);
+      sendOnStop.current = false;
+
+      recorder.current.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) chunks.current.push(event.data);
       };
+      recorder.current.onstop = () => {
+        const shouldCancel = cancelled.current;
+        const shouldSend = sendOnStop.current;
+        const mimeType = recorder.current?.mimeType || "audio/webm";
+        const recorded = [...chunks.current];
+        const snapshotBars = resampleBars(recordedSamplesRef.current, BAR_COUNT);
+        stopMeter();
+        stopTracks();
+
+        if (!mountedRef.current) return;
+        setRecording(false);
+
+        if (shouldCancel || recorded.length === 0) {
+          setFile(null);
+          setElapsed(0);
+          return;
+        }
+
+        const ext = mimeType.includes("mp4")
+          ? "m4a"
+          : mimeType.includes("ogg")
+            ? "ogg"
+            : "webm";
+        const voiceFile = new File(recorded, `voice-${Date.now()}.${ext}`, {
+          type: mimeType,
+        });
+        setWaveBars(snapshotBars);
+
+        if (shouldSend) {
+          uploadFile(voiceFile);
+        } else {
+          setFile(voiceFile);
+        }
+      };
+
       recorder.current.start();
       setElapsed(0);
       setRecording(true);
+      startMeter(mediaStream);
     } catch (err) {
-      stream.current?.getTracks().forEach((track) => track.stop());
+      stopMeter();
+      stopTracks();
       showError(err);
     }
   }
-  function stop(cancel = false) {
+
+  function stop({ cancel = false, sendImmediately = false } = {}) {
     cancelled.current = cancel;
-    recorder.current?.stop();
+    sendOnStop.current = sendImmediately;
+    if (recorder.current && recorder.current.state !== "inactive") {
+      recorder.current.stop();
+    } else {
+      stopMeter();
+      stopTracks();
+      setRecording(false);
+      if (cancel) {
+        setFile(null);
+        setElapsed(0);
+      }
+    }
   }
-  return recording ? (
-    <div className="voice-controls">
-      <span className="record-dot" />
-      {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")}
-      <button
-        type="button"
-        className="icon-button"
-        onClick={() => stop()}
-        aria-label="Stop recording"
+
+  function discardPreview() {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+    }
+    setPreviewPlaying(false);
+    setFile(null);
+    setElapsed(0);
+  }
+
+  function togglePreview() {
+    const audio = previewAudioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  }
+
+  function seekPreview(event) {
+    const audio = previewAudioRef.current;
+    const total = previewDuration || elapsed || 0;
+    if (!audio || !total) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    audio.currentTime = ratio * total;
+    setPreviewCurrent(ratio * total);
+  }
+
+  const previewTotal = previewDuration > 0 && Number.isFinite(previewDuration)
+    ? previewDuration
+    : elapsed;
+  const previewProgress = previewTotal > 0 ? Math.min(1, previewCurrent / previewTotal) : 0;
+
+  const staticAriaValue = useMemo(
+    () => Math.round(previewProgress * 100),
+    [previewProgress],
+  );
+
+  if (recording) {
+    return (
+      <motion.div
+        className="vr-bar"
+        initial={{ opacity: 0, scale: 0.98 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
       >
-        <Square size={19} />
-      </button>
-      <button
-        type="button"
-        className="icon-button"
-        onClick={() => stop(true)}
-        aria-label="Cancel recording"
+        <button
+          type="button"
+          className="vr-trash-btn"
+          onClick={() => stop({ cancel: true })}
+          aria-label="Discard recording"
+          title="Discard"
+        >
+          <Trash2 size={18} />
+        </button>
+
+        <div className="vr-pill" aria-live="polite">
+          <button
+            type="button"
+            className="vr-stop-btn"
+            onClick={() => stop()}
+            aria-label="Stop and preview recording"
+            title="Stop"
+          >
+            <Square size={12} fill="currentColor" strokeWidth={0} />
+          </button>
+
+          <div className="vr-waveform is-live" aria-hidden="true">
+            {Array.from({ length: BAR_COUNT }).map((_, i) => (
+              <span
+                key={i}
+                ref={(el) => {
+                  barRefs.current[i] = el;
+                }}
+                className="vr-wave-bar"
+              />
+            ))}
+          </div>
+
+          <span className="vr-timer">{formatTime(elapsed)}</span>
+        </div>
+
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.92 }}
+          className="vr-send-btn"
+          onClick={() => stop({ sendImmediately: true })}
+          disabled={sending}
+          aria-label="Send voice message"
+          title="Send"
+        >
+          <Send size={17} />
+        </motion.button>
+      </motion.div>
+    );
+  }
+
+  if (file) {
+    return (
+      <motion.div
+        className="vr-bar"
+        initial={{ opacity: 0, scale: 0.98 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
       >
-        <X size={19} />
-      </button>
-    </div>
-  ) : file ? (
-    <div className="voice-controls">
-      <audio src={url} controls />
-      <button
-        type="button"
-        className="icon-button"
-        onClick={() => setFile(null)}
-        aria-label="Discard recording"
-      >
-        <X />
-      </button>
-      <button
-        type="button"
-        className="icon-button"
-        onClick={async () => {
-          await send(file, "voice");
-          setFile(null);
-        }}
-        aria-label="Send recording"
-      >
-        <Send />
-      </button>
-    </div>
-  ) : (
+        <audio
+          ref={previewAudioRef}
+          src={url}
+          preload="metadata"
+          onLoadedMetadata={(event) => {
+            const d = event.currentTarget.duration;
+            if (Number.isFinite(d) && d > 0) setPreviewDuration(d);
+          }}
+          onTimeUpdate={(event) => setPreviewCurrent(event.currentTarget.currentTime)}
+          onPlay={() => setPreviewPlaying(true)}
+          onPause={() => setPreviewPlaying(false)}
+          onEnded={() => {
+            setPreviewPlaying(false);
+            setPreviewCurrent(0);
+          }}
+        />
+
+        <button
+          type="button"
+          className="vr-trash-btn"
+          onClick={discardPreview}
+          disabled={sending}
+          aria-label="Discard recording"
+          title="Discard"
+        >
+          <Trash2 size={18} />
+        </button>
+
+        <div className="vr-pill">
+          <button
+            type="button"
+            className="vr-play-btn"
+            onClick={togglePreview}
+            aria-label={previewPlaying ? "Pause preview" : "Play preview"}
+            title={previewPlaying ? "Pause" : "Play"}
+          >
+            {previewPlaying ? (
+              <Pause size={14} fill="currentColor" strokeWidth={0} />
+            ) : (
+              <Play
+                size={14}
+                fill="currentColor"
+                strokeWidth={0}
+                style={{ marginLeft: 2 }}
+              />
+            )}
+          </button>
+
+          <div
+            className="vr-waveform is-seekable"
+            role="slider"
+            tabIndex={0}
+            aria-label="Voice preview playback position"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={staticAriaValue}
+            onClick={seekPreview}
+            onKeyDown={(event) => {
+              const audio = previewAudioRef.current;
+              if (!audio || !previewTotal) return;
+              if (event.key === "ArrowRight") {
+                audio.currentTime = Math.min(previewTotal, audio.currentTime + 2);
+              } else if (event.key === "ArrowLeft") {
+                audio.currentTime = Math.max(0, audio.currentTime - 2);
+              }
+            }}
+          >
+            {waveBars.map((height, i) => {
+              const played = i / BAR_COUNT < previewProgress;
+              return (
+                <span
+                  key={i}
+                  className={`vr-wave-bar ${played ? "is-played" : "is-unplayed"}`}
+                  style={{ height: `${Math.round(height * 22)}px` }}
+                />
+              );
+            })}
+          </div>
+
+          <span className="vr-timer">
+            {formatTime(previewPlaying || previewCurrent > 0 ? previewCurrent : previewTotal)}
+          </span>
+        </div>
+
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.92 }}
+          className="vr-send-btn"
+          disabled={sending}
+          onClick={() => uploadFile(file)}
+          aria-label="Send voice message"
+          title="Send"
+        >
+          <Send size={17} />
+        </motion.button>
+      </motion.div>
+    );
+  }
+
+  return (
     <button
       type="button"
       className={lavender ? "mic-lavender-btn" : "icon-button"}
-      disabled={disabled}
+      disabled={disabled || sending}
       onClick={start}
       aria-label="Record voice message"
       title="Record voice note"

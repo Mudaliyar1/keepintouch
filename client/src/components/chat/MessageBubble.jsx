@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AnimatePresence,
@@ -12,15 +12,20 @@ import {
   Copy,
   Download,
   Ellipsis,
+  ExternalLink,
+  Eye,
   FileText,
   Flag,
   Forward,
   Info,
+  LoaderCircle,
   Paperclip,
+  Pause,
   Pencil,
   Phone,
   PhoneIncoming,
   PhoneOutgoing,
+  Play,
   Plus,
   Reply,
   RotateCcw,
@@ -30,9 +35,204 @@ import {
   Video,
 } from "lucide-react";
 import { request, showError } from "../../store";
-import { QUICK_EMOJIS, callSummary, timeOf } from "./chatUtils";
+import {
+  QUICK_EMOJIS,
+  callSummary,
+  fileExtLabel,
+  formatFileSize,
+  formatMediaDuration,
+  formatMessagePreview,
+  isDocumentMedia,
+  isPdfMedia,
+  timeOf,
+} from "./chatUtils";
 
 const FLOAT_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+const VOICE_BAR_COUNT = 24;
+
+function formatVoiceDuration(sec) {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const mins = Math.floor(safe / 60);
+  const rem = Math.floor(safe % 60);
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function buildWaveformBars(seed, count = VOICE_BAR_COUNT) {
+  const str = String(seed || "kit-voice");
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const bars = [];
+  for (let i = 0; i < count; i += 1) {
+    hash ^= i * 17 + 31;
+    hash = Math.imul(hash, 16777619);
+    const norm = ((hash >>> 0) % 1000) / 1000;
+    const envelope = 0.6 + 0.4 * Math.sin(((i + 1) / (count + 1)) * Math.PI);
+    bars.push(Math.min(1, Math.max(0.22, (0.28 + norm * 0.72) * envelope)));
+  }
+  return bars;
+}
+
+function groupReactions(reactions = []) {
+  const map = new Map();
+  for (const row of reactions) {
+    if (!row?.emoji) continue;
+    map.set(row.emoji, (map.get(row.emoji) || 0) + 1);
+  }
+  return Array.from(map.entries()).map(([emoji, count]) => ({ emoji, count }));
+}
+
+function VoiceNotePlayer({ url, mediaId }) {
+  const audioRef = useRef(null);
+  const [playing, setPlaying] = useState(false);
+  const [current, setCurrent] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [error, setError] = useState(false);
+
+  const bars = useMemo(() => buildWaveformBars(mediaId), [mediaId]);
+  const progress = duration > 0 ? Math.min(1, current / duration) : 0;
+
+  useEffect(() => {
+    setError(false);
+    setPlaying(false);
+    setCurrent(0);
+    setDuration(0);
+  }, [url]);
+
+  if (!url) {
+    return (
+      <div className="vn-player vn-skeleton" aria-label="Loading voice note">
+        <span className="vn-play-btn is-loading" />
+        <div className="vn-waveform" aria-hidden="true">
+          {bars.map((height, i) => (
+            <span
+              key={i}
+              className="vn-bar"
+              style={{ height: `${Math.round(height * 22)}px` }}
+            />
+          ))}
+        </div>
+        <span className="vn-duration">0:00</span>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="vn-player vn-error" role="alert">
+        <span>Unable to play voice note</span>
+      </div>
+    );
+  }
+
+  function togglePlay(event) {
+    event.stopPropagation();
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      audio.play().catch(() => setError(true));
+    } else {
+      audio.pause();
+    }
+  }
+
+  function handleSeek(event) {
+    event.stopPropagation();
+    const audio = audioRef.current;
+    if (!audio || !duration) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    audio.currentTime = ratio * duration;
+    setCurrent(ratio * duration);
+  }
+
+  return (
+    <div
+      className="vn-player"
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <audio
+        ref={audioRef}
+        src={url}
+        preload="metadata"
+        onLoadedMetadata={(event) => {
+          const d = event.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onDurationChange={(event) => {
+          const d = event.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onTimeUpdate={(event) => setCurrent(event.currentTarget.currentTime)}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => {
+          setPlaying(false);
+          setCurrent(0);
+        }}
+        onError={() => setError(true)}
+      />
+
+      <button
+        type="button"
+        className="vn-play-btn"
+        onClick={togglePlay}
+        aria-label={playing ? "Pause voice message" : "Play voice message"}
+      >
+        {playing ? (
+          <Pause size={14} fill="currentColor" strokeWidth={0} />
+        ) : (
+          <Play
+            size={14}
+            fill="currentColor"
+            strokeWidth={0}
+            style={{ marginLeft: 2 }}
+          />
+        )}
+      </button>
+
+      <div
+        className="vn-waveform"
+        role="slider"
+        tabIndex={0}
+        aria-label="Voice message playback position"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(progress * 100)}
+        onClick={handleSeek}
+        onKeyDown={(event) => {
+          const audio = audioRef.current;
+          if (!audio || !duration) return;
+          if (event.key === "ArrowRight") {
+            event.stopPropagation();
+            audio.currentTime = Math.min(duration, audio.currentTime + 2);
+          } else if (event.key === "ArrowLeft") {
+            event.stopPropagation();
+            audio.currentTime = Math.max(0, audio.currentTime - 2);
+          }
+        }}
+      >
+        {bars.map((height, i) => {
+          const played = i / VOICE_BAR_COUNT < progress;
+          return (
+            <span
+              key={i}
+              className={`vn-bar ${played ? "is-played" : ""}`}
+              style={{ height: `${Math.round(height * 22)}px` }}
+            />
+          );
+        })}
+      </div>
+
+      <span className="vn-duration">
+        {formatVoiceDuration(playing || current > 0 ? current : duration)}
+      </span>
+    </div>
+  );
+}
 
 function ReplyThumb({ media }) {
   const [url, setUrl] = useState("");
@@ -53,9 +253,157 @@ function ReplyThumb({ media }) {
   return <img className="reply-quote-thumb" src={url} alt="" />;
 }
 
-export function Attachment({ media, sender, createdAt, onOpenImage }) {
+function VideoThumbnail({ url, media, sender, createdAt, onOpenVideo }) {
+  const [duration, setDuration] = useState(0);
+
+  if (!url) {
+    return <div className="video-thumb-skeleton" aria-hidden="true" />;
+  }
+
+  return (
+    <button
+      type="button"
+      className="video-thumb-card"
+      aria-label={`Play ${media.filename || "video"}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        onOpenVideo?.({
+          url,
+          mediaId: media._id,
+          filename: media.filename,
+          sender,
+          createdAt,
+        });
+      }}
+    >
+      <video
+        src={url}
+        muted
+        playsInline
+        preload="metadata"
+        onLoadedMetadata={(event) => {
+          const d = event.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onDurationChange={(event) => {
+          const d = event.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+      />
+      <span className="video-thumb-play" aria-hidden="true">
+        <Play
+          size={20}
+          fill="currentColor"
+          strokeWidth={0}
+          style={{ marginLeft: 2 }}
+        />
+      </span>
+      {duration > 0 && (
+        <span className="video-thumb-duration">
+          {formatMediaDuration(duration)}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function openUrlExternally(url, filename) {
+  const opened = window.open(url, "_blank", "noopener,noreferrer");
+  if (!opened) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    if (filename) link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+}
+
+function DocumentCard({ media, initialUrl, sender, createdAt, onOpenDocument }) {
+  const [opening, setOpening] = useState(false);
+  const cachedRef = useRef({ url: "", fetchedAt: 0 });
+  const isPdf = isPdfMedia(media);
+  const ext = fileExtLabel(media);
+  const sizeText = formatFileSize(media.bytes || media.size);
+  const metaLabel = [ext, sizeText].filter(Boolean).join(" · ");
+
+  useEffect(() => {
+    if (initialUrl && !cachedRef.current.url) {
+      cachedRef.current = { url: initialUrl, fetchedAt: Date.now() };
+    }
+  }, [initialUrl]);
+
+  async function handleOpen(event) {
+    event.stopPropagation();
+    if (opening) return;
+    setOpening(true);
+    try {
+      let signedUrl = cachedRef.current.url;
+      const fresh = Date.now() - cachedRef.current.fetchedAt < 90_000;
+      if (!signedUrl || !fresh) {
+        const data = await request("get", `/media/${media._id}`);
+        signedUrl = data.url;
+        cachedRef.current = { url: signedUrl, fetchedAt: Date.now() };
+      }
+      if (!signedUrl) return;
+      if (isPdf) {
+        onOpenDocument?.({
+          url: signedUrl,
+          mediaId: media._id,
+          filename: media.filename,
+          mime: media.mime,
+          bytes: media.bytes || media.size,
+          sender,
+          createdAt,
+        });
+      } else {
+        openUrlExternally(signedUrl, media.filename);
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setOpening(false);
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      className="doc-card"
+      onClick={handleOpen}
+      aria-label={`Open ${media.filename || "document"}`}
+      aria-busy={opening || undefined}
+      disabled={opening}
+    >
+      <span className={`doc-card-badge ${isPdf ? "is-pdf" : "is-file"}`}>
+        {opening ? (
+          <LoaderCircle size={18} className="spin" />
+        ) : (
+          <FileText size={19} />
+        )}
+      </span>
+      <span className="doc-card-copy">
+        <strong title={media.filename}>{media.filename || "Document"}</strong>
+        <small>{metaLabel}</small>
+      </span>
+      <span className="doc-card-open-icon" aria-hidden="true">
+        {isPdf ? <Eye size={16} /> : <ExternalLink size={15} />}
+      </span>
+    </button>
+  );
+}
+
+export function Attachment({
+  media,
+  sender,
+  createdAt,
+  onOpenImage,
+  onOpenVideo,
+  onOpenDocument,
+}) {
   const [url, setUrl] = useState("");
-  const audio = useRef(null);
   useEffect(() => {
     let alive = true;
     request("get", `/media/${media._id}`)
@@ -95,35 +443,37 @@ export function Attachment({ media, sender, createdAt, onOpenImage }) {
     );
   }
 
+  if (media.mime?.startsWith("audio/") || media.category === "voice") {
+    return (
+      <div className="attachment attachment-voice-wrap">
+        <VoiceNotePlayer url={url} mediaId={media._id} />
+      </div>
+    );
+  }
+
+  if (media.mime?.startsWith("video/")) {
+    return (
+      <div className="attachment attachment-video-wrap">
+        <VideoThumbnail
+          url={url}
+          media={media}
+          sender={sender}
+          createdAt={createdAt}
+          onOpenVideo={onOpenVideo}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="attachment">
-      {url &&
-      (media.mime?.startsWith("audio/") || media.category === "voice") ? (
-        <div className="audio-attachment">
-          <audio ref={audio} controls src={url} />
-          <select
-            aria-label="Playback speed"
-            defaultValue="1"
-            className="form-select form-select-sm"
-            onChange={(event) => {
-              audio.current.playbackRate = Number(event.target.value);
-            }}
-          >
-            {[0.75, 1, 1.5, 2].map((speed) => (
-              <option key={speed} value={speed}>
-                {speed}×
-              </option>
-            ))}
-          </select>
-        </div>
-      ) : url && media.mime?.startsWith("video/") ? (
-        <video className="attachment-video" controls src={url} />
-      ) : (
-        <span className="attachment-file">
-          <FileText size={20} />
-          <span>{media.filename}</span>
-        </span>
-      )}
+    <div className="attachment attachment-doc-wrap">
+      <DocumentCard
+        media={media}
+        initialUrl={url}
+        sender={sender}
+        createdAt={createdAt}
+        onOpenDocument={onOpenDocument}
+      />
     </div>
   );
 }
@@ -138,7 +488,15 @@ export function LocalAttachmentPreview({ file }) {
   if (file.type.startsWith("image/"))
     return <img className="file-preview" src={url} alt="Attachment preview" />;
   if (file.type.startsWith("video/"))
-    return <video className="file-preview" src={url} controls />;
+    return (
+      <video
+        className="file-preview"
+        src={url}
+        muted
+        playsInline
+        preload="metadata"
+      />
+    );
   return <Paperclip size={17} />;
 }
 
@@ -230,7 +588,13 @@ export function CallRow({ call, userId, redial }) {
   );
 }
 
-export function MessageContextMenu({ menuState, own, onClose, onCommand }) {
+export function MessageContextMenu({
+  menuState,
+  own,
+  onClose,
+  onCommand,
+  onOpenDocument,
+}) {
   const menuRef = useRef(null);
   const [showMoreEmojis, setShowMoreEmojis] = useState(false);
   const [coords, setCoords] = useState({
@@ -292,6 +656,29 @@ export function MessageContextMenu({ menuState, own, onClose, onCommand }) {
 
   if (!menuState) return null;
   const { message } = menuState;
+
+  async function handleOpenDoc() {
+    onClose();
+    if (!message.media?._id) return;
+    try {
+      const data = await request("get", `/media/${message.media._id}`);
+      if (isPdfMedia(message.media)) {
+        onOpenDocument?.({
+          url: data.url,
+          mediaId: message.media._id,
+          filename: message.media.filename,
+          mime: message.media.mime,
+          bytes: message.media.bytes || message.media.size,
+          sender: message.sender?.name || "You",
+          createdAt: message.createdAt,
+        });
+      } else {
+        openUrlExternally(data.url, message.media.filename);
+      }
+    } catch (err) {
+      showError(err);
+    }
+  }
 
   async function handleDownload() {
     onClose();
@@ -404,6 +791,20 @@ export function MessageContextMenu({ menuState, own, onClose, onCommand }) {
                     <Reply size={15} />
                     <span>Reply</span>
                   </button>
+                  {message.media && isDocumentMedia(message.media) && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleOpenDoc}
+                    >
+                      {isPdfMedia(message.media) ? (
+                        <Eye size={15} />
+                      ) : (
+                        <ExternalLink size={15} />
+                      )}
+                      <span>Open</span>
+                    </button>
+                  )}
                   {message.media && (
                     <button
                       type="button"
@@ -504,6 +905,126 @@ export function MessageContextMenu({ menuState, own, onClose, onCommand }) {
   );
 }
 
+function SingleSelectReactionPill({
+  anchorRef,
+  rowRef,
+  message,
+  own,
+  onQuickReact,
+}) {
+  const pillRef = useRef(null);
+  const [showMore, setShowMore] = useState(false);
+  const [coords, setCoords] = useState({
+    top: -9999,
+    left: -9999,
+    ready: false,
+    placedBelow: false,
+  });
+
+  useEffect(() => {
+    setShowMore(false);
+  }, [message?._id]);
+
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const rowEl = rowRef?.current;
+    const pill = pillRef.current;
+    if (!anchor || !pill) return;
+
+    const update = () => {
+      const a = anchor.getBoundingClientRect();
+      const r = rowEl ? rowEl.getBoundingClientRect() : a;
+      const p = pill.getBoundingClientRect();
+      const pad = 12;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const headerSafe = 96;
+
+      let left = own ? a.right - p.width : a.left;
+      if (left + p.width > vw - pad) left = vw - p.width - pad;
+      if (left < pad) left = pad;
+
+      // Anchor above the full selection band edge so it never overlaps the band
+      let top = r.top - p.height - 12;
+      let placedBelow = false;
+      if (top < headerSafe) {
+        top = r.bottom + 12;
+        placedBelow = true;
+      }
+      if (top + p.height > vh - 86) {
+        top = Math.max(headerSafe, a.top - p.height - 12);
+        placedBelow = false;
+      }
+      setCoords({ top, left, ready: true, placedBelow });
+    };
+
+    update();
+    window.addEventListener("resize", update);
+    document.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      document.removeEventListener("scroll", update, true);
+    };
+  }, [anchorRef, rowRef, message?._id, own, showMore]);
+
+  if (!message || message.deletedAt || message.state) return null;
+
+  return createPortal(
+    <motion.div
+      ref={pillRef}
+      className="msg-select-react-float"
+      role="toolbar"
+      aria-label="Quick reactions"
+      style={{
+        top: coords.top,
+        left: coords.left,
+        visibility: coords.ready ? "visible" : "hidden",
+      }}
+      initial={{ opacity: 0, scale: 0.9, y: coords.placedBelow ? -6 : 6 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.9, y: coords.placedBelow ? -4 : 4 }}
+      transition={{ type: "spring", stiffness: 460, damping: 32 }}
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div className="msg-float-react-pill">
+        {FLOAT_REACTIONS.map((emoji) => (
+          <button
+            key={emoji}
+            type="button"
+            aria-label={`React with ${emoji}`}
+            onClick={() => onQuickReact?.(message, emoji)}
+          >
+            {emoji}
+          </button>
+        ))}
+        <button
+          type="button"
+          className="react-plus-btn"
+          aria-label="More emojis"
+          onClick={() => setShowMore((prev) => !prev)}
+        >
+          <Plus size={15} />
+        </button>
+      </div>
+      {showMore && (
+        <div className="msg-float-extra-emojis">
+          {QUICK_EMOJIS.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              onClick={() => onQuickReact?.(message, emoji)}
+            >
+              {emoji}
+            </button>
+          ))}
+        </div>
+      )}
+    </motion.div>,
+    document.body,
+  );
+}
+
 export function MessageBubble({
   message,
   own,
@@ -511,10 +1032,14 @@ export function MessageBubble({
   reply,
   onAction,
   onReply,
+  onQuickReact,
   onJumpToMessage,
   onOpenImage,
+  onOpenVideo,
+  onOpenDocument,
   selected,
   selectionActive,
+  showQuickReact = false,
   onSelect,
   showAuthor = true,
   showMeta = true,
@@ -523,6 +1048,8 @@ export function MessageBubble({
   searchQuery = "",
 }) {
   const sender = message.sender?.name || "You";
+  const bubbleAnchorRef = useRef(null);
+  const bandRef = useRef(null);
   const hold = useRef(null);
   const holdPoint = useRef(null);
   const heldAt = useRef(0);
@@ -532,6 +1059,12 @@ export function MessageBubble({
     holdPoint.current = null;
   };
   useEffect(() => () => clearTimeout(hold.current), []);
+  const startSelection = () => {
+    if (message.state) return;
+    heldAt.current = Date.now();
+    navigator.vibrate?.(12);
+    onSelect(message._id);
+  };
   const openActions = (element) => {
     if (message.state) return;
     heldAt.current = Date.now();
@@ -542,7 +1075,8 @@ export function MessageBubble({
     }
     onAction(message, element.getBoundingClientRect(), own);
   };
-  const canSwipeReply = !message.deletedAt && !message.state && Boolean(onReply);
+  const canSwipeReply =
+    !selectionActive && !message.deletedAt && !message.state && Boolean(onReply);
   const swipeX = useMotionValue(0);
   const [armed, setArmed] = useState(false);
   const armedRef = useRef(false);
@@ -554,6 +1088,31 @@ export function MessageBubble({
     message.media?.mime?.startsWith("image/") &&
     !message.text &&
     !message.forwarded;
+
+  const isVideoOnly =
+    !message.deletedAt &&
+    message.media?.mime?.startsWith("video/") &&
+    !message.text &&
+    !message.forwarded;
+
+  const isVoiceOnly =
+    !message.deletedAt &&
+    (message.media?.mime?.startsWith("audio/") ||
+      message.media?.category === "voice") &&
+    !message.text &&
+    !message.forwarded;
+
+  const isDocOnly =
+    !message.deletedAt &&
+    isDocumentMedia(message.media) &&
+    !message.text &&
+    !message.forwarded;
+
+  const hasReactions = Boolean(message.reactions?.length);
+  const groupedReactions = useMemo(
+    () => (hasReactions ? groupReactions(message.reactions) : []),
+    [hasReactions, message.reactions],
+  );
 
   const replyTargetName = reply?.sender?.name || "";
   const replySenderId =
@@ -586,14 +1145,29 @@ export function MessageBubble({
     : "";
 
   return (
-    <motion.div
-      layout="position"
-      data-message-id={message._id}
-      initial={{ opacity: 0, y: 10, scale: 0.98 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-      className={`message-row ${own ? "own" : ""} ${isGrouped ? "is-grouped" : ""} ${selected ? "message-selected" : ""} ${isHighlighted ? "is-jump-highlight" : ""}`}
+    <div
+      ref={bandRef}
+      className={`msg-select-band ${selected ? "is-selected" : ""} ${selectionActive ? "is-selection-mode" : ""}`}
+      onClickCapture={(event) => {
+        if (!selectionActive || message.state) return;
+        if (Date.now() - heldAt.current < 450) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        onSelect(message._id);
+      }}
     >
+      <motion.div
+        layout="position"
+        data-message-id={message._id}
+        initial={{ opacity: 0, y: 10, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+        className={`message-row ${own ? "own" : ""} ${isGrouped ? "is-grouped" : ""} ${hasReactions ? "has-reactions" : ""} ${selected ? "message-selected" : ""} ${isHighlighted ? "is-jump-highlight" : ""}`}
+      >
       {!own && showAuthor && sender && !message.replyTo && (
         <span className="message-author">{sender}</span>
       )}
@@ -610,9 +1184,9 @@ export function MessageBubble({
               <ReplyThumb media={reply.media} />
             )}
             <span>
-              {reply?.text ||
-                reply?.media?.filename ||
-                "Attachment or earlier message"}
+              {reply
+                ? formatMessagePreview(reply).text
+                : "Attachment or earlier message"}
             </span>
           </button>
         </div>
@@ -652,74 +1226,87 @@ export function MessageBubble({
             }
           }}
         >
-          <div
-            className={`message-bubble ${isImageOnly ? "has-image-only" : ""} ${!message.deletedAt && message.media?.mime?.startsWith("image/") && !isImageOnly ? "has-image-with-text" : ""}`}
-            onClickCapture={(event) => {
-              if (Date.now() - heldAt.current < 700) {
+          <div className="bubble-anchor" ref={bubbleAnchorRef}>
+            <div
+              className={`message-bubble ${isImageOnly ? "has-image-only" : ""} ${isVideoOnly ? "has-video-only" : ""} ${isVoiceOnly ? "has-voice-only" : ""} ${isDocOnly ? "has-doc-only" : ""} ${!message.deletedAt && message.media?.mime?.startsWith("image/") && !isImageOnly ? "has-image-with-text" : ""} ${!message.deletedAt && message.media?.mime?.startsWith("video/") && !isVideoOnly ? "has-video-with-text" : ""}`}
+              onPointerDown={(event) => {
+                if (event.button !== 0 || message.state) return;
+                clearHold();
+                holdPoint.current = { x: event.clientX, y: event.clientY };
+                hold.current = setTimeout(startSelection, 450);
+              }}
+              onPointerMove={(event) => {
+                const point = holdPoint.current;
+                if (
+                  point &&
+                  Math.hypot(event.clientX - point.x, event.clientY - point.y) >
+                    8
+                )
+                  clearHold();
+              }}
+              onPointerUp={clearHold}
+              onPointerCancel={clearHold}
+              onPointerLeave={clearHold}
+              onContextMenu={(event) => {
                 event.preventDefault();
-                event.stopPropagation();
-                return;
-              }
-              if (selectionActive && !message.state) {
-                event.preventDefault();
-                event.stopPropagation();
-                onSelect(message._id);
-              }
-            }}
-            onPointerDown={(event) => {
-              if (event.button !== 0 || message.state) return;
-              clearHold();
-              const element = event.currentTarget;
-              holdPoint.current = { x: event.clientX, y: event.clientY };
-              hold.current = setTimeout(() => openActions(element), 500);
-            }}
-            onPointerMove={(event) => {
-              const point = holdPoint.current;
-              if (point && Math.hypot(event.clientX - point.x, event.clientY - point.y) > 10) clearHold();
-            }}
-            onPointerUp={clearHold}
-            onPointerCancel={clearHold}
-            onPointerLeave={clearHold}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              clearHold();
-              if (Date.now() - heldAt.current > 800) openActions(event.currentTarget);
-            }}
-          >
-            {message.deletedAt ? (
-              <i className="muted">Message deleted</i>
-            ) : (
-              <>
-                {message.forwarded && (
-                  <small className="bubble-flag">Forwarded</small>
-                )}
-                {message.media && (
-                  <Attachment
-                    media={message.media}
-                    sender={sender}
-                    createdAt={message.createdAt}
-                    onOpenImage={onOpenImage}
-                  />
-                )}
-                {message.text && (
-                  <span className="message-text">
-                    <HighlightedText text={message.text} query={searchQuery} />
+                clearHold();
+                if (Date.now() - heldAt.current > 600)
+                  openActions(event.currentTarget);
+              }}
+            >
+              {message.deletedAt ? (
+                <i className="muted">Message deleted</i>
+              ) : (
+                <>
+                  {message.forwarded && (
+                    <small className="bubble-flag">Forwarded</small>
+                  )}
+                  {message.media && (
+                    <Attachment
+                      media={message.media}
+                      sender={sender}
+                      createdAt={message.createdAt}
+                      onOpenImage={onOpenImage}
+                      onOpenVideo={onOpenVideo}
+                      onOpenDocument={onOpenDocument}
+                    />
+                  )}
+                  {message.text && (
+                    <span className="message-text">
+                      <HighlightedText text={message.text} query={searchQuery} />
+                    </span>
+                  )}
+                  {message.editedAt && (
+                    <small className="bubble-flag">Edited</small>
+                  )}
+                </>
+              )}
+            </div>
+            {hasReactions && (
+              <button
+                type="button"
+                className="msg-reactions"
+                aria-label="Message reactions"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (message.state) return;
+                  onAction(
+                    message,
+                    event.currentTarget.getBoundingClientRect(),
+                    own,
+                  );
+                }}
+              >
+                {groupedReactions.map(({ emoji, count }) => (
+                  <span key={emoji} className="msg-reaction-item">
+                    <span>{emoji}</span>
+                    {count > 1 && <small>{count}</small>}
                   </span>
-                )}
-                {message.editedAt && (
-                  <small className="bubble-flag">Edited</small>
-                )}
-              </>
-            )}
-            {message.reactions?.length > 0 && (
-              <div className="reactions">
-                {message.reactions.map((row, i) => (
-                  <span key={i}>{row.emoji}</span>
                 ))}
-              </div>
+              </button>
             )}
           </div>
-          {!message.state && (
+          {!message.state && !selectionActive && (
             <button
               type="button"
               className="message-menu icon-button"
@@ -731,15 +1318,6 @@ export function MessageBubble({
             >
               <Ellipsis size={17} />
             </button>
-          )}
-          {selected && (
-            <input
-              aria-label="Selected message"
-              className="select-check"
-              type="checkbox"
-              checked
-              onChange={() => onSelect(message._id)}
-            />
           )}
         </motion.div>
       </div>
@@ -764,6 +1342,18 @@ export function MessageBubble({
           )}
         </div>
       )}
-    </motion.div>
+      <AnimatePresence>
+        {showQuickReact && selected && (
+          <SingleSelectReactionPill
+            anchorRef={bubbleAnchorRef}
+            rowRef={bandRef}
+            message={message}
+            own={own}
+            onQuickReact={onQuickReact}
+          />
+        )}
+      </AnimatePresence>
+      </motion.div>
+    </div>
   );
 }

@@ -1,18 +1,17 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-  Archive,
-  BellOff,
+  ArrowLeft,
   Copy,
   ExternalLink,
   FileText,
   Flag,
+  LoaderCircle,
   LogOut,
-  MailCheck,
   Mic,
   Pencil,
   Phone,
-  Pin,
+  Play,
   Search,
   ShieldBan,
   Trash2,
@@ -21,12 +20,13 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { request } from "../../store";
+import { request, showError } from "../../store";
 import { Avatar } from "../common";
-import { nameOf } from "./chatUtils";
+import { fileExtLabel, isPdfMedia, nameOf } from "./chatUtils";
 
-function MediaThumb({ media, onOpenImage }) {
+function MediaThumb({ media, onOpenImage, onOpenVideo, onOpenDocument }) {
   const [url, setUrl] = useState("");
+  const [opening, setOpening] = useState(false);
   useEffect(() => {
     let alive = true;
     request("get", `/media/${media._id}`)
@@ -42,6 +42,7 @@ function MediaThumb({ media, onOpenImage }) {
   const isImg = media.mime?.startsWith("image/");
   const isAudio = media.mime?.startsWith("audio/") || media.category === "voice";
   const isVideo = media.mime?.startsWith("video/");
+  const isPdf = isPdfMedia(media);
 
   if (isImg && url) {
     return (
@@ -62,63 +63,76 @@ function MediaThumb({ media, onOpenImage }) {
     );
   }
 
+  if (isVideo && url) {
+    return (
+      <button
+        type="button"
+        className="media-thumb-tile is-video-tile"
+        title={media.filename}
+        aria-label={`Play ${media.filename || "video"}`}
+        onClick={() =>
+          onOpenVideo?.({
+            url,
+            mediaId: media._id,
+            filename: media.filename,
+          })
+        }
+      >
+        <video src={url} muted playsInline preload="metadata" />
+        <span className="media-thumb-play-badge" aria-hidden="true">
+          <Play
+            size={14}
+            fill="currentColor"
+            strokeWidth={0}
+            style={{ marginLeft: 1 }}
+          />
+        </span>
+      </button>
+    );
+  }
+
+  async function handleOpenFile() {
+    if (opening) return;
+    setOpening(true);
+    try {
+      const data = await request("get", `/media/${media._id}`);
+      const signedUrl = data.url;
+      if (!signedUrl) return;
+      if (isPdf) {
+        onOpenDocument?.({
+          url: signedUrl,
+          mediaId: media._id,
+          filename: media.filename,
+          mime: media.mime,
+          bytes: media.bytes || media.size,
+        });
+      } else {
+        window.open(signedUrl, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setOpening(false);
+    }
+  }
+
   return (
-    <a
-      href={url || undefined}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="media-thumb-tile"
+    <button
+      type="button"
+      className="media-thumb-tile is-doc-tile"
       title={media.filename}
+      aria-label={`Open ${media.filename || "document"}`}
+      onClick={handleOpenFile}
+      disabled={opening}
     >
-      {isVideo && url ? (
-        <video src={url} muted />
+      {opening ? (
+        <LoaderCircle size={18} className="spin" />
       ) : isAudio ? (
         <Mic size={20} />
       ) : (
         <FileText size={20} />
       )}
-    </a>
-  );
-}
-
-/**
- * Scroll-safe pill switch: ignores taps that were actually scroll gestures.
- */
-function ScrollSafeSwitch({ checked, label, onToggle }) {
-  const touchStartY = useRef(null);
-  const movedRef = useRef(false);
-
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className={`kit-switch ${checked ? "is-on" : ""}`}
-      onTouchStart={(event) => {
-        touchStartY.current = event.touches[0].clientY;
-        movedRef.current = false;
-      }}
-      onTouchMove={(event) => {
-        if (
-          touchStartY.current !== null &&
-          Math.abs(event.touches[0].clientY - touchStartY.current) > 8
-        ) {
-          movedRef.current = true;
-        }
-      }}
-      onTouchEnd={() => {
-        touchStartY.current = null;
-      }}
-      onClick={() => {
-        if (movedRef.current) {
-          movedRef.current = false;
-          return;
-        }
-        onToggle();
-      }}
-    >
-      <span className="kit-switch-thumb" />
+      {!isAudio && <small>{fileExtLabel(media)}</small>}
     </button>
   );
 }
@@ -132,9 +146,10 @@ export function DetailsDrawer({
   directDisconnected,
   onClose,
   onOpenImage,
+  onOpenVideo,
+  onOpenDocument,
   onStartCall,
   onOpenSearch,
-  onToggleSetting,
   onClearHistory,
   onReport,
   onBlock,
@@ -168,7 +183,6 @@ export function DetailsDrawer({
     <AnimatePresence>
       {open && conversation && (
         <>
-          {/* Translucent blurred backdrop (visible on mobile/compact overlay) */}
           <motion.div
             className="drawer-backdrop info-drawer-backdrop"
             initial={{ opacity: 0 }}
@@ -181,22 +195,24 @@ export function DetailsDrawer({
             className="details-panel"
             role="dialog"
             aria-label="Conversation info"
-            initial={{ x: "100%", opacity: 0.92 }}
+            initial={{ x: "100%", opacity: 0.94 }}
             animate={{ x: 0, opacity: 1 }}
-            exit={{ x: "100%", opacity: 0.92 }}
+            exit={{ x: "100%", opacity: 0.94 }}
             transition={{ type: "spring", stiffness: 360, damping: 34 }}
           >
-            {/* Sticky Clean Top Bar */}
+            {/* Sticky Clean Top Bar with Back Arrow */}
             <header className="info-drawer-bar">
-              <h2>Info</h2>
-              <button
-                type="button"
-                className="dark-circle-btn"
-                onClick={onClose}
-                aria-label="Close info"
-              >
-                <X size={18} />
-              </button>
+              <div className="info-bar-left">
+                <button
+                  type="button"
+                  className="dark-circle-btn info-back-btn"
+                  onClick={onClose}
+                  aria-label="Back to chat"
+                >
+                  <ArrowLeft size={19} />
+                </button>
+                <h2>Info</h2>
+              </div>
             </header>
 
             <div className="info-drawer-scroll">
@@ -205,7 +221,7 @@ export function DetailsDrawer({
                 <div className="info-hero-avatar">
                   <Avatar
                     person={conversation.peer || conversation}
-                    size={80}
+                    size={84}
                   />
                 </div>
                 <h3>{nameOf(conversation)}</h3>
@@ -263,33 +279,6 @@ export function DetailsDrawer({
                 </div>
               </section>
 
-              {/* Grouped Settings Card — plain div rows so scrolling never triggers nested button */}
-              <section className="info-card">
-                {[
-                  ["pinned", "Pin conversation", Pin],
-                  ["archived", "Archive conversation", Archive],
-                  ["muted", "Mute notifications", BellOff],
-                  ["unread", "Mark as unread", MailCheck],
-                ].map(([key, label, Icon]) => {
-                  const checked = Boolean(conversation.settings[key]);
-                  return (
-                    <div className="info-toggle-row" key={key}>
-                      <span className="info-toggle-label">
-                        <span className="info-row-icon">
-                          <Icon size={16} />
-                        </span>
-                        <span>{label}</span>
-                      </span>
-                      <ScrollSafeSwitch
-                        checked={checked}
-                        label={label}
-                        onToggle={() => onToggleSetting(key)}
-                      />
-                    </div>
-                  );
-                })}
-              </section>
-
               {/* Shared Media & Links Card */}
               {(attachments.length > 0 || links.length > 0) && (
                 <section className="info-card">
@@ -313,6 +302,8 @@ export function DetailsDrawer({
                           key={`${media._id}-${index}`}
                           media={media}
                           onOpenImage={onOpenImage}
+                          onOpenVideo={onOpenVideo}
+                          onOpenDocument={onOpenDocument}
                         />
                       ))}
                     </div>
@@ -410,7 +401,7 @@ export function DetailsDrawer({
                 </section>
               )}
 
-              {/* Danger / Safety Card */}
+              {/* Safety / Danger Card */}
               <section className="info-card info-danger-card">
                 <button
                   type="button"

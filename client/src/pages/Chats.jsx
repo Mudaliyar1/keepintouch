@@ -4,9 +4,16 @@ import { useSelector } from "react-redux";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
+  Copy,
+  Forward,
+  Info,
   MessageCircle,
+  MoreVertical,
+  Pencil,
   Phone,
+  Reply,
   Search,
+  Trash2,
   Video,
   X,
 } from "lucide-react";
@@ -14,7 +21,16 @@ import { Avatar, Busy, Empty } from "../components/common";
 import { NotificationsDrawer } from "../components/NotificationsDrawer";
 import { useCalls } from "../components/Calls";
 import { useData, action } from "../hooks/useData";
-import { emit, refresh, request, showError, socket, store, toast } from "../store";
+import {
+  addLocalNotification,
+  emit,
+  refresh,
+  request,
+  showError,
+  socket,
+  store,
+  toast,
+} from "../store";
 import { ChatSidebar } from "../components/chat/ChatSidebar";
 import { MessageTimeline } from "../components/chat/MessageTimeline";
 import { MessageContextMenu } from "../components/chat/MessageBubble";
@@ -22,11 +38,17 @@ import { ChatComposer } from "../components/chat/ChatComposer";
 import { DetailsDrawer } from "../components/chat/DetailsDrawer";
 import { ChatModals } from "../components/chat/ChatModals";
 import { ImageLightbox } from "../components/chat/ImageLightbox";
+import { VideoLightbox } from "../components/chat/VideoLightbox";
+import { DocumentLightbox } from "../components/chat/DocumentLightbox";
 import {
+  findExpiredMuteIds,
+  formatMessagePreview,
+  isConversationMuted,
   mergeMessage,
   mergeMessages,
   nameOf,
   newClientId,
+  setConversationMuteUntil,
 } from "../components/chat/chatUtils";
 
 export function Chats({ groupsOnly = false }) {
@@ -51,7 +73,11 @@ export function Chats({ groupsOnly = false }) {
   const [modal, setModal] = useState(null);
   const [contextMenu, setContextMenu] = useState(null);
   const [lightboxImage, setLightboxImage] = useState(null);
+  const [lightboxVideo, setLightboxVideo] = useState(null);
+  const [lightboxDoc, setLightboxDoc] = useState(null);
+  const [lastReactionByConvo, setLastReactionByConvo] = useState({});
   const [actionPending, setActionPending] = useState(false);
+  const [openingUserId, setOpeningUserId] = useState(null);
   const [details, setDetails] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -60,6 +86,8 @@ export function Chats({ groupsOnly = false }) {
   const [uploading, setUploading] = useState(false);
   const [messageQuery, setMessageQuery] = useState("");
   const [selected, setSelected] = useState([]);
+  const [selMenuOpen, setSelMenuOpen] = useState(false);
+  const selMenuRef = useRef(null);
   const [emoji, setEmoji] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [unreadIncoming, setUnreadIncoming] = useState(0);
@@ -74,6 +102,10 @@ export function Chats({ groupsOnly = false }) {
   const typingTimers = useRef({});
   const searchTimer = useRef(null);
   const messageRef = useRef([]);
+  const reactionsByMsgRef = useRef(new Map());
+  const listingsRef = useRef([]);
+  const connectionsRef = useRef([]);
+  const groupMembersRef = useRef([]);
   const historyRequest = useRef(null);
   const appliedSearch = useRef("");
   const readIds = useRef(new Set());
@@ -100,9 +132,81 @@ export function Chats({ groupsOnly = false }) {
     attachments: [],
     links: [],
   });
-  const unreadNotifications = notifications.data.filter(
-    (row) => !row.readAt,
-  ).length;
+  const localNotifications = useSelector(
+    (state) => state.localNotifications || [],
+  );
+  const unreadNotifications =
+    notifications.data.filter((row) => !row.readAt).length +
+    localNotifications.filter((row) => !row.readAt).length;
+
+  listingsRef.current = listings.data;
+  connectionsRef.current = connections.data;
+  groupMembersRef.current = groupMembers.data;
+
+  // Auto-expire timed conversation mutes stored locally
+  useEffect(() => {
+    const checkExpired = async () => {
+      const expired = findExpiredMuteIds(listingsRef.current);
+      if (!expired.length) return;
+      for (const convoId of expired) setConversationMuteUntil(convoId, null);
+      try {
+        await Promise.all(
+          expired.map((convoId) =>
+            request("patch", `/chat/${convoId}/settings`, { muted: false }),
+          ),
+        );
+        listings.reload();
+      } catch {}
+    };
+    checkExpired();
+    const timer = setInterval(checkExpired, 60_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listings.data.length]);
+
+  const selectedMessages = messages.filter((row) => selected.includes(row._id));
+  const singleSelected =
+    selectedMessages.length === 1 ? selectedMessages[0] : null;
+  const singleOwn = Boolean(
+    singleSelected && singleSelected.sender?._id === user._id,
+  );
+  const canReplySelected = Boolean(
+    singleSelected && !singleSelected.deletedAt && !singleSelected.state,
+  );
+  const canEditSelected = Boolean(
+    singleSelected &&
+      singleOwn &&
+      !singleSelected.deletedAt &&
+      singleSelected.text,
+  );
+  const canCopySelected = selectedMessages.some(
+    (row) => !row.deletedAt && row.text,
+  );
+  const canForwardSelected = selectedMessages.some((row) => !row.deletedAt);
+
+  useEffect(() => {
+    if (selected.length === 0) {
+      setSelMenuOpen(false);
+      return;
+    }
+    const onKey = (event) => {
+      if (event.key === "Escape") {
+        if (selMenuOpen) setSelMenuOpen(false);
+        else setSelected([]);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [selected.length, selMenuOpen]);
+
+  useEffect(() => {
+    if (!selMenuOpen) return;
+    const onDown = (event) => {
+      if (!selMenuRef.current?.contains(event.target)) setSelMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [selMenuOpen]);
 
   const timeline = [
     ...messages.map((row) => ({ ...row, kind: "message" })),
@@ -216,6 +320,14 @@ export function Chats({ groupsOnly = false }) {
         requestScroll("auto");
       } else {
         loadedIdRef.current = activeId;
+      }
+      for (const row of data.messages) {
+        if (row?._id) {
+          reactionsByMsgRef.current.set(
+            row._id,
+            Array.isArray(row.reactions) ? row.reactions : [],
+          );
+        }
       }
       updateMessages((old) =>
         mergeMessages(
@@ -346,6 +458,12 @@ export function Chats({ groupsOnly = false }) {
 
   useEffect(() => {
     const receive = (message) => {
+      if (message?._id) {
+        reactionsByMsgRef.current.set(
+          message._id,
+          Array.isArray(message.reactions) ? message.reactions : [],
+        );
+      }
       listings.reload();
       if (message.conversation) {
         clearTimeout(typingTimers.current[message.conversation]);
@@ -368,6 +486,94 @@ export function Chats({ groupsOnly = false }) {
       markRead([message]);
     };
     const changed = (message) => {
+      if (message?._id) {
+        const cached = reactionsByMsgRef.current.get(message._id);
+        const existingMsg = messageRef.current.find(
+          (row) => row._id === message._id,
+        );
+        const prevReactions = cached || existingMsg?.reactions || [];
+        const nextReactions = Array.isArray(message.reactions)
+          ? message.reactions
+          : [];
+        reactionsByMsgRef.current.set(message._id, nextReactions);
+
+        const senderId = String(
+          message.sender?._id || message.sender?.id || message.sender || "",
+        );
+        const isOwnMessage = senderId === String(user._id);
+
+        if (isOwnMessage && !message.deletedAt && nextReactions.length > 0) {
+          const added = nextReactions.find(
+            (next) =>
+              next?.user &&
+              next?.emoji &&
+              String(next.user) !== String(user._id) &&
+              !prevReactions.some(
+                (prev) =>
+                  String(prev.user) === String(next.user) &&
+                  prev.emoji === next.emoji,
+              ),
+          );
+          if (added) {
+            const reactorId = String(added.user);
+            const fromMember = groupMembersRef.current.find(
+              (m) => String(m.user?._id) === reactorId,
+            )?.user?.name;
+            const fromListing = listingsRef.current.find(
+              (c) => String(c.peer?._id) === reactorId,
+            )?.peer?.name;
+            const fromConnection = connectionsRef.current.find(
+              (c) => String(c.user?._id) === reactorId,
+            )?.user?.name;
+            const reactorName =
+              fromMember || fromListing || fromConnection || "Someone";
+            const nowIso = new Date().toISOString();
+            const previewText =
+              formatMessagePreview(message).text || "Your message";
+            const title = `${reactorName} reacted ${added.emoji} to your message`;
+            const link = `/app/chats/${message.conversation}`;
+
+            const targetConv = listingsRef.current.find(
+              (c) => c._id === message.conversation,
+            );
+            const muted = isConversationMuted(targetConv);
+
+            setLastReactionByConvo((prev) => ({
+              ...prev,
+              [message.conversation]: {
+                emoji: added.emoji,
+                reactorName,
+                at: nowIso,
+                messageId: message._id,
+              },
+            }));
+
+            if (!muted) {
+              store.dispatch(
+                toast({
+                  title,
+                  body: previewText,
+                  link,
+                  kind: "reaction",
+                }),
+              );
+            }
+            store.dispatch(
+              addLocalNotification({
+                _id: `react-${message._id}-${reactorId}-${added.emoji}-${Date.now()}`,
+                kind: "reaction",
+                title,
+                body: previewText,
+                link,
+                createdAt: nowIso,
+                readAt: muted ? nowIso : null,
+                isLocal: true,
+              }),
+            );
+          }
+        }
+      }
+
       listings.reload();
       if (message.conversation === id)
         updateMessages((old) =>
@@ -766,13 +972,37 @@ export function Chats({ groupsOnly = false }) {
     } catch {}
   }
 
-  function startDirect(targetUserId) {
-    action("post", "/chat/direct", { user: targetUserId }, listings.reload)
-      .then((value) => {
-        setModal(null);
-        navigate(`/app/chats/${value._id}`);
-      })
-      .catch(() => {});
+  async function startDirect(targetUserId) {
+    if (!targetUserId) return;
+    const targetKey = String(targetUserId);
+    const existing = listings.data.find(
+      (row) =>
+        row.type === "direct" &&
+        (String(row.peer?._id || "") === targetKey ||
+          (Array.isArray(row.members) &&
+            row.members.some(
+              (m) => String(m?._id || m?.user || m) === targetKey,
+            ))),
+    );
+    if (existing) {
+      setModal(null);
+      navigate(`/app/chats/${existing._id}`);
+      return;
+    }
+    if (openingUserId === targetKey) return;
+    setOpeningUserId(targetKey);
+    try {
+      const value = await request("post", "/chat/direct", {
+        user: targetUserId,
+      });
+      setModal(null);
+      navigate(`/app/chats/${value._id}`);
+      listings.reload();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setOpeningUserId((prev) => (prev === targetKey ? null : prev));
+    }
   }
 
   const archivedCount = listings.data.filter(
@@ -857,10 +1087,104 @@ export function Chats({ groupsOnly = false }) {
         archivedCount={archivedCount}
         unreadNotifications={unreadNotifications}
         typingByConvo={typingByConvo}
+        lastReactionByConvo={lastReactionByConvo}
         onOpenNotifications={() => setNotifOpen(true)}
         onNewChat={() => setModal({ type: groupsOnly ? "group" : "new" })}
         onNewGroup={() => setModal({ type: "group" })}
         onOpenDirect={startDirect}
+        openingUserId={openingUserId}
+        onBulkSetting={async (ids, payload) => {
+          try {
+            await Promise.all(
+              ids.map((convoId) =>
+                request("patch", `/chat/${convoId}/settings`, payload),
+              ),
+            );
+            await listings.reload();
+            const label =
+              "pinned" in payload
+                ? payload.pinned
+                  ? "Pinned"
+                  : "Unpinned"
+                : "muted" in payload
+                  ? payload.muted
+                    ? "Muted"
+                    : "Unmuted"
+                  : "archived" in payload
+                    ? payload.archived
+                      ? "Archived"
+                      : "Unarchived"
+                    : "unread" in payload
+                      ? payload.unread
+                        ? "Marked as unread"
+                        : "Marked as read"
+                      : "Updated";
+            store.dispatch(
+              toast(
+                ids.length > 1 ? `${label} ${ids.length} chats` : label,
+              ),
+            );
+          } catch (err) {
+            showError(err);
+          }
+        }}
+        onBulkMute={async (ids, { muted, until, label }) => {
+          try {
+            for (const convoId of ids) {
+              setConversationMuteUntil(convoId, muted ? until : null);
+            }
+            await Promise.all(
+              ids.map((convoId) =>
+                request("patch", `/chat/${convoId}/settings`, { muted }),
+              ),
+            );
+            await listings.reload();
+            if (!muted) {
+              store.dispatch(
+                toast(
+                  ids.length > 1
+                    ? `Notifications unmuted for ${ids.length} chats`
+                    : "Notifications unmuted",
+                ),
+              );
+            } else {
+              const suffix =
+                label === "Always" ? "always" : `for ${label.toLowerCase()}`;
+              store.dispatch(
+                toast(
+                  ids.length > 1
+                    ? `Muted ${ids.length} chats ${suffix}`
+                    : `Muted ${suffix}`,
+                ),
+              );
+            }
+          } catch (err) {
+            showError(err);
+          }
+        }}
+        onBulkClear={async (ids) => {
+          try {
+            await Promise.all(
+              ids.map((convoId) =>
+                request("patch", `/chat/${convoId}/settings`, { clear: true }),
+              ),
+            );
+            if (id && ids.includes(id)) {
+              clearSearch();
+              load(undefined, "", false, true);
+            }
+            await listings.reload();
+            store.dispatch(
+              toast(
+                ids.length > 1
+                  ? `Cleared history for ${ids.length} chats`
+                  : "History cleared",
+              ),
+            );
+          } catch (err) {
+            showError(err);
+          }
+        }}
       />
 
       <section className="active-chat">
@@ -887,122 +1211,327 @@ export function Chats({ groupsOnly = false }) {
           )
         ) : (
           <>
-            {/* Dark Obsidian Chat Header */}
-            <header className="chat-header-obsidian">
-              <div className="chat-header-row">
-                <button
-                  type="button"
-                  className="dark-circle-btn mobile-back"
-                  aria-label="Back to conversations"
-                  onClick={() => navigate("/app/chats")}
-                >
-                  <ArrowLeft size={18} />
-                </button>
-
-                <button
-                  type="button"
-                  className="chat-header-trigger"
-                  onClick={() => setDetails(!details)}
-                  aria-label={`Open info for ${nameOf(conversation)}`}
-                  title="Conversation info"
-                >
-                  <span className="chat-header-avatar-outer">
-                    <span className="chat-header-avatar-ring">
-                      <Avatar
-                        person={conversation.peer || conversation}
-                        size={38}
-                      />
-                    </span>
-                    {conversation.peer?.online && (
-                      <i className="header-online-dot" />
-                    )}
-                  </span>
-
-                  <span className="chat-header-person">
-                    <strong>{nameOf(conversation)}</strong>
-                    <AnimatePresence mode="wait" initial={false}>
-                      {activeTyping ? (
-                        <motion.small
-                          key="typing"
-                          className="typing-text header-typing-indicator"
-                          initial={{ opacity: 0, y: 3 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: -3 }}
-                          transition={{ duration: 0.16 }}
-                        >
-                          <span>
-                            {conversation.type === "group" && activeTyping.name
-                              ? `${activeTyping.name.split(" ")[0]} typing`
-                              : "typing"}
-                          </span>
-                          <span className="mini-typing-dots" aria-hidden="true">
-                            <i className="kit-typing-dot mini" />
-                            <i className="kit-typing-dot mini" />
-                            <i className="kit-typing-dot mini" />
-                          </span>
-                        </motion.small>
-                      ) : (
-                        <motion.small
-                          key="status"
-                          initial={{ opacity: 0, y: 3 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: -3 }}
-                          transition={{ duration: 0.16 }}
-                        >
-                          {onlineStatus}
-                        </motion.small>
-                      )}
-                    </AnimatePresence>
-                  </span>
-                </button>
-
-                <div className="chat-header-actions">
-                  <button
-                    type="button"
-                    className={`dark-circle-btn ${searchOpen ? "is-active" : ""}`}
-                    aria-label="Search messages"
-                    title="Search messages"
-                    onClick={() => {
-                      if (searchOpen) {
-                        clearSearch();
-                        setSearchOpen(false);
-                      } else {
-                        setSearchOpen(true);
-                      }
-                    }}
+            {/* Dark Obsidian Chat Header (swaps to Selection Action Bar when messages selected) */}
+            <header
+              className={`chat-header-obsidian ${selected.length > 0 ? "is-selecting" : ""}`}
+            >
+              <AnimatePresence mode="wait" initial={false}>
+                {selected.length > 0 ? (
+                  <motion.div
+                    key="msg-selection-bar"
+                    className="chat-selection-bar"
+                    initial={{ opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                   >
-                    <Search size={17} />
-                  </button>
-                  {conversation.type === "direct" && (
-                    <>
+                    <div className="sidebar-sel-left">
                       <button
                         type="button"
-                        className="dark-circle-btn"
-                        disabled={directDisconnected}
-                        onClick={() =>
-                          calls.start(id, "voice", conversation.peer)
-                        }
-                        aria-label="Voice call"
-                        title="Voice call"
+                        className="dark-circle-btn sel-icon-btn"
+                        aria-label="Exit message selection"
+                        onClick={() => {
+                          setSelected([]);
+                          setSelMenuOpen(false);
+                        }}
                       >
-                        <Phone size={17} />
+                        <ArrowLeft size={18} />
                       </button>
+                      <span className="sidebar-sel-count">
+                        {selected.length}
+                      </span>
+                    </div>
+
+                    <div className="sidebar-sel-actions">
+                      {canReplySelected && (
+                        <button
+                          type="button"
+                          className="dark-circle-btn sel-icon-btn"
+                          aria-label="Reply"
+                          title="Reply"
+                          onClick={() => {
+                            handleQuickReply(singleSelected);
+                            setSelected([]);
+                          }}
+                        >
+                          <Reply size={17} />
+                        </button>
+                      )}
+                      {canEditSelected && (
+                        <button
+                          type="button"
+                          className="dark-circle-btn sel-icon-btn"
+                          aria-label="Edit message"
+                          title="Edit"
+                          onClick={() => {
+                            setModal({ type: "edit", message: singleSelected });
+                            setSelected([]);
+                          }}
+                        >
+                          <Pencil size={16} />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="dark-circle-btn"
-                        disabled={directDisconnected}
-                        onClick={() =>
-                          calls.start(id, "video", conversation.peer)
-                        }
-                        aria-label="Video call"
-                        title="Video call"
+                        className="dark-circle-btn sel-icon-btn is-danger"
+                        aria-label="Delete selected messages"
+                        title="Delete"
+                        disabled={actionPending}
+                        onClick={() => {
+                          if (singleSelected) {
+                            setModal({
+                              type: "delete",
+                              mode: singleOwn ? "delete" : "hide",
+                              message: singleSelected,
+                            });
+                            setSelected([]);
+                          } else {
+                            bulkDeleteForMe();
+                          }
+                        }}
                       >
-                        <Video size={17} />
+                        <Trash2 size={17} />
                       </button>
-                    </>
-                  )}
-                </div>
-              </div>
+                      {canForwardSelected && (
+                        <button
+                          type="button"
+                          className="dark-circle-btn sel-icon-btn"
+                          aria-label="Forward selected messages"
+                          title="Forward"
+                          onClick={() => {
+                            const forwardable = selectedMessages.filter(
+                              (row) => !row.deletedAt,
+                            );
+                            if (forwardable.length === 1) {
+                              setModal({
+                                type: "forward",
+                                message: forwardable[0],
+                              });
+                            } else if (forwardable.length > 1) {
+                              setModal({
+                                type: "forward",
+                                message: forwardable[0],
+                                messageIds: forwardable.map((r) => r._id),
+                              });
+                            }
+                          }}
+                        >
+                          <Forward size={17} />
+                        </button>
+                      )}
+
+                      {(canCopySelected || singleSelected) && (
+                        <div className="sidebar-menu-wrap" ref={selMenuRef}>
+                          <button
+                            type="button"
+                            className={`dark-circle-btn sel-icon-btn ${selMenuOpen ? "is-active" : ""}`}
+                            aria-label="More message actions"
+                            aria-expanded={selMenuOpen}
+                            aria-haspopup="menu"
+                            onClick={() => setSelMenuOpen((open) => !open)}
+                          >
+                            <MoreVertical size={17} />
+                          </button>
+                          <AnimatePresence>
+                            {selMenuOpen && (
+                              <motion.div
+                                className="sidebar-dropdown"
+                                role="menu"
+                                aria-label="Selected message options"
+                                initial={{ opacity: 0, scale: 0.94, y: -6 }}
+                                animate={{ opacity: 1, scale: 1, y: 0 }}
+                                exit={{ opacity: 0, scale: 0.94, y: -6 }}
+                                transition={{
+                                  type: "spring",
+                                  stiffness: 460,
+                                  damping: 32,
+                                }}
+                              >
+                                {canCopySelected && (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={async () => {
+                                      setSelMenuOpen(false);
+                                      const copied = selectedMessages
+                                        .filter(
+                                          (row) => !row.deletedAt && row.text,
+                                        )
+                                        .map((row) => row.text)
+                                        .join("\n\n");
+                                      try {
+                                        await navigator.clipboard.writeText(
+                                          copied,
+                                        );
+                                        store.dispatch(
+                                          toast(
+                                            selectedMessages.length > 1
+                                              ? "Messages copied"
+                                              : "Message copied",
+                                          ),
+                                        );
+                                      } catch (err) {
+                                        showError(err);
+                                      }
+                                      setSelected([]);
+                                    }}
+                                  >
+                                    <Copy size={16} />
+                                    <span>Copy</span>
+                                  </button>
+                                )}
+                                {singleSelected && (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setSelMenuOpen(false);
+                                      setModal({
+                                        type: "info",
+                                        message: singleSelected,
+                                      });
+                                      setSelected([]);
+                                    }}
+                                  >
+                                    <Info size={16} />
+                                    <span>Message info</span>
+                                  </button>
+                                )}
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                      )}
+                    </div>
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key="chat-default-header"
+                    className="chat-header-row"
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 4 }}
+                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                  >
+                    <button
+                      type="button"
+                      className="dark-circle-btn mobile-back"
+                      aria-label="Back to conversations"
+                      onClick={() => navigate("/app/chats")}
+                    >
+                      <ArrowLeft size={18} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="chat-header-trigger"
+                      onClick={() => setDetails(!details)}
+                      aria-label={`Open info for ${nameOf(conversation)}`}
+                      title="Conversation info"
+                    >
+                      <span className="chat-header-avatar-outer">
+                        <span className="chat-header-avatar-ring">
+                          <Avatar
+                            person={conversation.peer || conversation}
+                            size={38}
+                          />
+                        </span>
+                        {conversation.peer?.online && (
+                          <i className="header-online-dot" />
+                        )}
+                      </span>
+
+                      <span className="chat-header-person">
+                        <strong>{nameOf(conversation)}</strong>
+                        <AnimatePresence mode="wait" initial={false}>
+                          {activeTyping ? (
+                            <motion.small
+                              key="typing"
+                              className="typing-text header-typing-indicator"
+                              initial={{ opacity: 0, y: 3 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -3 }}
+                              transition={{ duration: 0.16 }}
+                            >
+                              <span>
+                                {conversation.type === "group" &&
+                                activeTyping.name
+                                  ? `${activeTyping.name.split(" ")[0]} typing`
+                                  : "typing"}
+                              </span>
+                              <span
+                                className="mini-typing-dots"
+                                aria-hidden="true"
+                              >
+                                <i className="kit-typing-dot mini" />
+                                <i className="kit-typing-dot mini" />
+                                <i className="kit-typing-dot mini" />
+                              </span>
+                            </motion.small>
+                          ) : (
+                            <motion.small
+                              key="status"
+                              initial={{ opacity: 0, y: 3 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -3 }}
+                              transition={{ duration: 0.16 }}
+                            >
+                              {onlineStatus}
+                            </motion.small>
+                          )}
+                        </AnimatePresence>
+                      </span>
+                    </button>
+
+                    <div className="chat-header-actions">
+                      <button
+                        type="button"
+                        className={`dark-circle-btn ${searchOpen ? "is-active" : ""}`}
+                        aria-label="Search messages"
+                        title="Search messages"
+                        onClick={() => {
+                          if (searchOpen) {
+                            clearSearch();
+                            setSearchOpen(false);
+                          } else {
+                            setSearchOpen(true);
+                          }
+                        }}
+                      >
+                        <Search size={17} />
+                      </button>
+                      {conversation.type === "direct" && (
+                        <>
+                          <button
+                            type="button"
+                            className="dark-circle-btn"
+                            disabled={directDisconnected}
+                            onClick={() =>
+                              calls.start(id, "voice", conversation.peer)
+                            }
+                            aria-label="Voice call"
+                            title="Voice call"
+                          >
+                            <Phone size={17} />
+                          </button>
+                          <button
+                            type="button"
+                            className="dark-circle-btn"
+                            disabled={directDisconnected}
+                            onClick={() =>
+                              calls.start(id, "video", conversation.peer)
+                            }
+                            aria-label="Video call"
+                            title="Video call"
+                          >
+                            <Video size={17} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               <AnimatePresence>
                 {searchOpen && (
@@ -1089,9 +1618,15 @@ export function Chats({ groupsOnly = false }) {
                   setContextMenu({ message, anchorRect, own })
                 }
                 onReply={handleQuickReply}
+                onQuickReact={async (message, emoji) => {
+                  await messageAction(message, "react", { emoji });
+                  setSelected([]);
+                }}
                 onJumpToMessage={handleJumpToMessage}
                 highlightedId={highlightedId}
                 onOpenImage={(image) => setLightboxImage(image)}
+                onOpenVideo={(video) => setLightboxVideo(video)}
+                onOpenDocument={(doc) => setLightboxDoc(doc)}
                 selected={selected}
                 onSelect={select}
                 onRedial={(type, peer) => calls.start(id, type, peer)}
@@ -1107,39 +1642,6 @@ export function Chats({ groupsOnly = false }) {
                 isGroup={conversation.type === "group"}
                 typingUser={activeTyping}
               />
-
-              <AnimatePresence>
-                {selected.length > 0 && (
-                  <motion.div
-                    className="selection-bar"
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 8 }}
-                  >
-                    <span>
-                      <strong>{selected.length}</strong> selected
-                    </span>
-                    <div className="selection-bar-actions">
-                    <button
-                      type="button"
-                      className="cream-pill-btn btn-sm-pill"
-                      disabled={actionPending}
-                      onClick={bulkDeleteForMe}
-                    >
-                      Delete for me
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      onClick={() => setSelected([])}
-                      aria-label="Clear selection"
-                    >
-                      <X size={17} />
-                    </button>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
 
               <ChatComposer
                 text={text}
@@ -1204,9 +1706,10 @@ export function Chats({ groupsOnly = false }) {
         directDisconnected={directDisconnected}
         onClose={() => setDetails(false)}
         onOpenImage={(image) => setLightboxImage(image)}
+        onOpenVideo={(video) => setLightboxVideo(video)}
+        onOpenDocument={(doc) => setLightboxDoc(doc)}
         onStartCall={(type) => calls.start(id, type, conversation.peer)}
         onOpenSearch={() => setSearchOpen(true)}
-        onToggleSetting={toggleSetting}
         onClearHistory={() => {
           if (confirm("Clear your conversation history?"))
             action("patch", `/chat/${id}/settings`, { clear: true }, () => {
@@ -1273,11 +1776,22 @@ export function Chats({ groupsOnly = false }) {
         own={Boolean(contextMenu?.own)}
         onClose={() => setContextMenu(null)}
         onCommand={handleContextCommand}
+        onOpenDocument={(doc) => setLightboxDoc(doc)}
       />
 
       <ImageLightbox
         image={lightboxImage}
         onClose={() => setLightboxImage(null)}
+      />
+
+      <VideoLightbox
+        video={lightboxVideo}
+        onClose={() => setLightboxVideo(null)}
+      />
+
+      <DocumentLightbox
+        doc={lightboxDoc}
+        onClose={() => setLightboxDoc(null)}
       />
 
       <NotificationsDrawer
@@ -1349,18 +1863,30 @@ export function Chats({ groupsOnly = false }) {
             .catch(() => {})
         }
         onMessageAction={messageAction}
-        onForward={(targetConversationId, messageId) =>
-          sendPayload({
-            conversation: targetConversationId,
-            clientId: newClientId(),
-            forward: messageId,
-          })
+        onForward={(targetConversationId, messageIds) => {
+          const ids = Array.isArray(messageIds) ? messageIds : [messageIds];
+          return Promise.all(
+            ids.map((mid) =>
+              sendPayload({
+                conversation: targetConversationId,
+                clientId: newClientId(),
+                forward: mid,
+              }),
+            ),
+          )
             .then(() => {
               setModal(null);
-              store.dispatch(toast("Message forwarded"));
+              setSelected([]);
+              store.dispatch(
+                toast(
+                  ids.length > 1
+                    ? `Forwarded ${ids.length} messages`
+                    : "Message forwarded",
+                ),
+              );
             })
-            .catch(showError)
-        }
+            .catch(showError);
+        }}
         onSubmitReport={(event) => {
           event.preventDefault();
           const data = Object.fromEntries(new FormData(event.currentTarget));

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link, useNavigate } from "react-router-dom";
 import {
   AnimatePresence,
@@ -7,16 +8,32 @@ import {
   animate,
 } from "framer-motion";
 import {
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
   Bell,
-  ChevronDown,
+  BellOff,
+  Check,
+  CheckCheck,
+  FileText,
+  Heart,
+  Image,
+  MailCheck,
+  MailOpen,
   MessageCircle,
   MessageSquarePlus,
+  Mic,
   MoreVertical,
   Pin,
+  PinOff,
   Plus,
   Search,
   Settings,
+  Trash2,
   Users,
+  Video,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { Avatar, Empty } from "../common";
 import { MessageReceipt } from "./MessageBubble";
@@ -24,9 +41,19 @@ import {
   avatarToneClass,
   callSummary,
   firstNameOf,
+  formatMessagePreview,
+  formatMuteTooltip,
+  isConversationMuted,
   nameOf,
   timeOf,
 } from "./chatUtils";
+
+const MUTE_OPTIONS = [
+  { key: "1h", label: "1 hour", durationMs: 1 * 60 * 60 * 1000 },
+  { key: "3h", label: "3 hours", durationMs: 3 * 60 * 60 * 1000 },
+  { key: "6h", label: "6 hours", durationMs: 6 * 60 * 60 * 1000 },
+  { key: "always", label: "Always", durationMs: null },
+];
 
 const SHEET_SPRING = {
   type: "spring",
@@ -71,22 +98,112 @@ export function ChatSidebar({
   onFilterChange,
   unreadNotifications,
   typingByConvo = {},
+  lastReactionByConvo = {},
   onOpenNotifications,
   onNewChat,
   onNewGroup,
   onOpenDirect,
+  openingUserId = null,
+  onBulkSetting,
+  onBulkMute,
+  onBulkClear,
 }) {
   const navigate = useNavigate();
   const [activeOpen, setActiveOpen] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [selMenuOpen, setSelMenuOpen] = useState(false);
+  const [muteModalTargets, setMuteModalTargets] = useState(null);
+  const [muteChoice, setMuteChoice] = useState("1h");
   const scrollRef = useRef(null);
   const dragStartY = useRef(null);
   const dragStartX = useRef(null);
   const draggingRef = useRef(false);
   const fabWrapRef = useRef(null);
   const menuWrapRef = useRef(null);
+  const selMenuRef = useRef(null);
+  const holdTimerRef = useRef(null);
+  const holdPointRef = useRef(null);
+  const justLongPressedRef = useRef(false);
   const sheetY = useMotionValue(0);
+
+  const selectionMode = selectedIds.length > 0;
+  const selectedRows = filtered.filter((row) => selectedIds.includes(row._id));
+  const allPinned =
+    selectedRows.length > 0 &&
+    selectedRows.every((row) => Boolean(row.settings?.pinned));
+  const allMuted =
+    selectedRows.length > 0 &&
+    selectedRows.every((row) => isConversationMuted(row));
+  const allArchived =
+    selectedRows.length > 0 &&
+    selectedRows.every((row) => Boolean(row.settings?.archived));
+  const allUnread =
+    selectedRows.length > 0 &&
+    selectedRows.every(
+      (row) => Boolean(row.settings?.unread) || (row.unreadCount || 0) > 0,
+    );
+
+  function clearHold() {
+    clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = null;
+    holdPointRef.current = null;
+  }
+
+  function exitSelection() {
+    setSelectedIds([]);
+    setSelMenuOpen(false);
+  }
+
+  function toggleSelect(convoId) {
+    setSelectedIds((prev) =>
+      prev.includes(convoId)
+        ? prev.filter((item) => item !== convoId)
+        : [...prev, convoId],
+    );
+  }
+
+  useEffect(() => () => clearTimeout(holdTimerRef.current), []);
+
+  // Clear selection when switching filter tabs
+  useEffect(() => {
+    setSelectedIds([]);
+    setSelMenuOpen(false);
+  }, [filter]);
+
+  // Close mute modal on Escape
+  useEffect(() => {
+    if (!muteModalTargets) return;
+    const onKey = (event) => {
+      if (event.key === "Escape") setMuteModalTargets(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [muteModalTargets]);
+
+  // Escape key exits selection mode or closes selection overflow menu
+  useEffect(() => {
+    if (!selectionMode || muteModalTargets) return;
+    const onKey = (event) => {
+      if (event.key === "Escape") {
+        if (selMenuOpen) setSelMenuOpen(false);
+        else exitSelection();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [selectionMode, selMenuOpen, muteModalTargets]);
+
+  // Close selection overflow menu on outside click
+  useEffect(() => {
+    if (!selMenuOpen) return;
+    const onDocDown = (event) => {
+      if (!selMenuRef.current?.contains(event.target)) setSelMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDocDown);
+    return () => document.removeEventListener("pointerdown", onDocDown);
+  }, [selMenuOpen]);
 
   const acceptedConnections = (connections || []).filter(
     (row) => row.state === "accepted" && row.user,
@@ -187,80 +304,264 @@ export function ChatSidebar({
   return (
     <aside className="conversation-list">
       {/* Dark Obsidian Espresso Header */}
-      <div className="sidebar-obsidian">
-        <header className="sidebar-top-row">
-          <div className="sidebar-greeting">
-            <span className="greeting-eyebrow">
-              Welcome {firstNameOf(user)}
-            </span>
-            <h1>{groupsOnly ? "Groups" : "Kit"}</h1>
-          </div>
-          <div className="sidebar-menu-wrap" ref={menuWrapRef}>
-            <button
-              type="button"
-              className={`dark-circle-btn notif-trigger ${menuOpen ? "is-active" : ""}`}
-              aria-label="More options"
-              aria-expanded={menuOpen}
-              aria-haspopup="menu"
-              onClick={() => setMenuOpen((open) => !open)}
+      <div className={`sidebar-obsidian ${selectionMode ? "is-selecting" : ""}`}>
+        <AnimatePresence mode="wait" initial={false}>
+          {selectionMode ? (
+            <motion.header
+              key="selection-bar"
+              className="sidebar-selection-bar"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
             >
-              <MoreVertical size={18} />
-              {unreadNotifications > 0 && !menuOpen && (
-                <span className="notif-trigger-dot" />
-              )}
-            </button>
-            <AnimatePresence>
-              {menuOpen && (
-                <motion.div
-                  className="sidebar-dropdown"
-                  role="menu"
-                  aria-label="Chat options"
-                  initial={{ opacity: 0, scale: 0.94, y: -6 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.94, y: -6 }}
-                  transition={{ type: "spring", stiffness: 460, damping: 32 }}
+              <div className="sidebar-sel-left">
+                <button
+                  type="button"
+                  className="dark-circle-btn sel-icon-btn"
+                  aria-label="Exit selection"
+                  onClick={exitSelection}
                 >
+                  <ArrowLeft size={18} />
+                </button>
+                <span className="sidebar-sel-count">{selectedIds.length}</span>
+              </div>
+
+              <div className="sidebar-sel-actions">
+                <button
+                  type="button"
+                  className="dark-circle-btn sel-icon-btn"
+                  aria-label={allPinned ? "Unpin selected" : "Pin selected"}
+                  title={allPinned ? "Unpin" : "Pin"}
+                  onClick={async () => {
+                    await onBulkSetting?.(selectedIds, { pinned: !allPinned });
+                    exitSelection();
+                  }}
+                >
+                  {allPinned ? <PinOff size={17} /> : <Pin size={17} />}
+                </button>
+                <button
+                  type="button"
+                  className="dark-circle-btn sel-icon-btn"
+                  aria-label={allMuted ? "Unmute selected" : "Mute selected"}
+                  title={allMuted ? "Unmute" : "Mute"}
+                  onClick={async () => {
+                    if (allMuted) {
+                      await onBulkMute?.(selectedIds, {
+                        muted: false,
+                        until: null,
+                        label: "",
+                      });
+                      exitSelection();
+                    } else {
+                      const single =
+                        selectedRows.length === 1 ? selectedRows[0] : null;
+                      setMuteChoice("1h");
+                      setMuteModalTargets({
+                        ids: [...selectedIds],
+                        title: single
+                          ? `Mute ${nameOf(single)}`
+                          : "Mute notifications",
+                      });
+                    }
+                  }}
+                >
+                  {allMuted ? <Volume2 size={17} /> : <VolumeX size={17} />}
+                </button>
+                <button
+                  type="button"
+                  className="dark-circle-btn sel-icon-btn"
+                  aria-label={
+                    allArchived ? "Unarchive selected" : "Archive selected"
+                  }
+                  title={allArchived ? "Unarchive" : "Archive"}
+                  onClick={async () => {
+                    await onBulkSetting?.(selectedIds, {
+                      archived: !allArchived,
+                    });
+                    exitSelection();
+                  }}
+                >
+                  {allArchived ? (
+                    <ArchiveRestore size={17} />
+                  ) : (
+                    <Archive size={17} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="dark-circle-btn sel-icon-btn is-danger"
+                  aria-label="Clear history for selected"
+                  title="Clear history"
+                  onClick={async () => {
+                    const label =
+                      selectedIds.length === 1
+                        ? "Clear history for this conversation?"
+                        : `Clear history for ${selectedIds.length} conversations?`;
+                    if (!confirm(label)) return;
+                    await onBulkClear?.(selectedIds);
+                    exitSelection();
+                  }}
+                >
+                  <Trash2 size={17} />
+                </button>
+
+                <div className="sidebar-menu-wrap" ref={selMenuRef}>
                   <button
                     type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onNewGroup();
-                    }}
+                    className={`dark-circle-btn sel-icon-btn ${selMenuOpen ? "is-active" : ""}`}
+                    aria-label="More selection actions"
+                    aria-expanded={selMenuOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setSelMenuOpen((open) => !open)}
                   >
-                    <Users size={16} />
-                    <span>New group</span>
+                    <MoreVertical size={17} />
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenNotifications();
-                    }}
-                  >
-                    <Bell size={16} />
-                    <span>Notifications</span>
-                    {unreadNotifications > 0 && (
-                      <span className="dropdown-lav-dot" aria-label={`${unreadNotifications} unread`} />
+                  <AnimatePresence>
+                    {selMenuOpen && (
+                      <motion.div
+                        className="sidebar-dropdown"
+                        role="menu"
+                        aria-label="Bulk chat actions"
+                        initial={{ opacity: 0, scale: 0.94, y: -6 }}
+                        animate={{ opacity: 1, scale: 1, y: 0 }}
+                        exit={{ opacity: 0, scale: 0.94, y: -6 }}
+                        transition={{
+                          type: "spring",
+                          stiffness: 460,
+                          damping: 32,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={async () => {
+                            setSelMenuOpen(false);
+                            await onBulkSetting?.(selectedIds, {
+                              unread: !allUnread,
+                            });
+                            exitSelection();
+                          }}
+                        >
+                          {allUnread ? (
+                            <>
+                              <MailOpen size={16} />
+                              <span>Mark as read</span>
+                            </>
+                          ) : (
+                            <>
+                              <MailCheck size={16} />
+                              <span>Mark as unread</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setSelMenuOpen(false);
+                            setSelectedIds(filtered.map((row) => row._id));
+                          }}
+                        >
+                          <CheckCheck size={16} />
+                          <span>Select all</span>
+                        </button>
+                      </motion.div>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      navigate("/app/settings");
-                    }}
-                  >
-                    <Settings size={16} />
-                    <span>Settings</span>
-                  </button>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        </header>
+                  </AnimatePresence>
+                </div>
+              </div>
+            </motion.header>
+          ) : (
+            <motion.header
+              key="default-bar"
+              className="sidebar-top-row"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <div className="sidebar-greeting">
+                <span className="greeting-eyebrow">
+                  Welcome {firstNameOf(user)}
+                </span>
+                <h1>{groupsOnly ? "Groups" : "Kit"}</h1>
+              </div>
+              <div className="sidebar-menu-wrap" ref={menuWrapRef}>
+                <button
+                  type="button"
+                  className={`dark-circle-btn notif-trigger ${menuOpen ? "is-active" : ""}`}
+                  aria-label="More options"
+                  aria-expanded={menuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setMenuOpen((open) => !open)}
+                >
+                  <MoreVertical size={18} />
+                  {unreadNotifications > 0 && !menuOpen && (
+                    <span className="notif-trigger-dot" />
+                  )}
+                </button>
+                <AnimatePresence>
+                  {menuOpen && (
+                    <motion.div
+                      className="sidebar-dropdown"
+                      role="menu"
+                      aria-label="Chat options"
+                      initial={{ opacity: 0, scale: 0.94, y: -6 }}
+                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                      exit={{ opacity: 0, scale: 0.94, y: -6 }}
+                      transition={{
+                        type: "spring",
+                        stiffness: 460,
+                        damping: 32,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onNewGroup();
+                        }}
+                      >
+                        <Users size={16} />
+                        <span>New group</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenNotifications();
+                        }}
+                      >
+                        <Bell size={16} />
+                        <span>Notifications</span>
+                        {unreadNotifications > 0 && (
+                          <span
+                            className="dropdown-lav-dot"
+                            aria-label={`${unreadNotifications} unread`}
+                          />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          navigate("/app/settings");
+                        }}
+                      >
+                        <Settings size={16} />
+                        <span>Settings</span>
+                      </button>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </motion.header>
+          )}
+        </AnimatePresence>
 
         {/* Silky GPU-friendly grid-template-rows reveal for Active strip */}
         <div
@@ -306,22 +607,31 @@ export function ChatSidebar({
 
                 {activeStrip.slice(0, 12).map((row) => {
                   const person = row.user;
+                  const isOpening =
+                    openingUserId !== null &&
+                    String(openingUserId) === String(person._id);
                   return (
                     <motion.button
                       key={row._id}
                       type="button"
                       whileTap={{ scale: 0.94 }}
-                      className="story-item"
+                      className={`story-item ${isOpening ? "is-opening" : ""}`}
                       role="listitem"
+                      disabled={isOpening}
+                      aria-busy={isOpening || undefined}
                       tabIndex={activeOpen ? 0 : -1}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onTouchStart={(event) => event.stopPropagation()}
                       onClick={() => onOpenDirect(person._id)}
                       title={person.name}
                     >
                       <span
-                        className={`story-ring ${avatarToneClass(person._id)} ${person.online ? "is-online" : ""}`}
+                        className={`story-ring ${avatarToneClass(person._id)} ${person.online ? "is-online" : ""} ${isOpening ? "is-opening" : ""}`}
                       >
                         <Avatar person={person} size={46} />
-                        {person.online && <i className="story-online-dot" />}
+                        {person.online && !isOpening && (
+                          <i className="story-online-dot" />
+                        )}
                       </span>
                       <small>{person.name.split(" ")[0]}</small>
                     </motion.button>
@@ -377,14 +687,6 @@ export function ChatSidebar({
             }}
           >
             <span className="sheet-handle-pill" />
-            <motion.span
-              className="sheet-handle-chevron-wrap"
-              initial={false}
-              animate={{ rotate: activeOpen ? 180 : 0 }}
-              transition={SHEET_SPRING}
-            >
-              <ChevronDown size={13} className="sheet-handle-chevron" />
-            </motion.span>
           </button>
         </div>
 
@@ -479,8 +781,26 @@ export function ChatSidebar({
                     new Date(row.last.createdAt))
                   ? row.lastCall
                   : null;
+              const latestActivityAt =
+                lastCall?.createdAt || row.last?.createdAt || 0;
+              const recentReaction = lastReactionByConvo[row._id];
+              const showReactionPreview =
+                recentReaction &&
+                new Date(recentReaction.at) >= new Date(latestActivityAt);
+              const previewInfo = formatMessagePreview(row.last);
+              const PreviewIcon =
+                previewInfo.kind === "video"
+                  ? Video
+                  : previewInfo.kind === "image"
+                    ? Image
+                    : previewInfo.kind === "voice"
+                      ? Mic
+                      : previewInfo.kind === "file"
+                        ? FileText
+                        : null;
               const tone = avatarToneClass(row.peer?._id || row._id);
               const unread = row.unreadCount || (row.settings.unread ? 1 : 0);
+              const isSelected = selectedIds.includes(row._id);
               return (
                 <motion.div
                   key={row._id}
@@ -493,17 +813,74 @@ export function ChatSidebar({
                 >
                   <Link
                     to={`/app/chats/${row._id}`}
-                    className={`conversation-item ${activeId === row._id ? "active" : ""}`}
+                    className={`conversation-item ${activeId === row._id && !selectionMode ? "active" : ""} ${isSelected ? "is-selected" : ""}`}
+                    aria-selected={selectionMode ? isSelected : undefined}
+                    onPointerDown={(event) => {
+                      if (event.button > 0) return;
+                      clearHold();
+                      holdPointRef.current = {
+                        x: event.clientX,
+                        y: event.clientY,
+                      };
+                      holdTimerRef.current = setTimeout(() => {
+                        justLongPressedRef.current = true;
+                        navigator.vibrate?.(12);
+                        toggleSelect(row._id);
+                        clearHold();
+                      }, 450);
+                    }}
+                    onPointerMove={(event) => {
+                      const pt = holdPointRef.current;
+                      if (
+                        pt &&
+                        Math.hypot(event.clientX - pt.x, event.clientY - pt.y) >
+                          8
+                      ) {
+                        clearHold();
+                      }
+                    }}
+                    onPointerUp={clearHold}
+                    onPointerCancel={clearHold}
+                    onPointerLeave={clearHold}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      clearHold();
+                      toggleSelect(row._id);
+                    }}
+                    onClick={(event) => {
+                      if (justLongPressedRef.current) {
+                        event.preventDefault();
+                        justLongPressedRef.current = false;
+                        return;
+                      }
+                      if (selectionMode) {
+                        event.preventDefault();
+                        toggleSelect(row._id);
+                      }
+                    }}
                   >
                     <span className={`convo-avatar-wrap ${tone}`}>
                       <Avatar person={row.peer || row} size={46} />
-                      {row.peer?.online && <i className="avatar-online-dot" />}
+                      {isSelected ? (
+                        <span
+                          className="convo-select-badge"
+                          aria-label="Selected"
+                        >
+                          <Check size={12} strokeWidth={3} />
+                        </span>
+                      ) : (
+                        row.peer?.online && <i className="avatar-online-dot" />
+                      )}
                     </span>
                     <div className="convo-body">
                       <div className="convo-top">
                         <strong>{nameOf(row)}</strong>
                         <small className="convo-time">
-                          {timeOf(lastCall?.createdAt || row.last?.createdAt)}
+                          {timeOf(
+                            showReactionPreview
+                              ? recentReaction.at
+                              : lastCall?.createdAt || row.last?.createdAt,
+                          )}
                         </small>
                       </div>
                       <div className="convo-bottom">
@@ -521,18 +898,43 @@ export function ChatSidebar({
                               <i className="kit-typing-dot mini" />
                             </span>
                           </span>
+                        ) : showReactionPreview ? (
+                          <span className="conversation-preview preview-with-icon is-reaction">
+                            <Heart size={12} fill="currentColor" strokeWidth={0} />
+                            <span>
+                              Reacted {recentReaction.emoji} to your message
+                            </span>
+                          </span>
+                        ) : lastCall ? (
+                          <span className="conversation-preview">
+                            {`${callSummary(lastCall, user._id).name} · ${callSummary(lastCall, user._id).status}`}
+                          </span>
+                        ) : row.last ? (
+                          <span className="conversation-preview preview-with-icon">
+                            {PreviewIcon && <PreviewIcon size={13} />}
+                            <span>{previewInfo.text}</span>
+                          </span>
                         ) : (
                           <span className="conversation-preview">
-                            {lastCall
-                              ? `${callSummary(lastCall, user._id).name} · ${callSummary(lastCall, user._id).status}`
-                              : row.last?.deletedAt
-                                ? "Message deleted"
-                                : row.last?.text ||
-                                  row.last?.media?.filename ||
-                                  "Start a conversation"}
+                            Start a conversation
                           </span>
                         )}
                         <span className="convo-indicators">
+                          {isConversationMuted(row) && (
+                            <span
+                              className="convo-muted-icon"
+                              title={formatMuteTooltip(
+                                row._id,
+                                row.settings?.muted,
+                              )}
+                              aria-label={formatMuteTooltip(
+                                row._id,
+                                row.settings?.muted,
+                              )}
+                            >
+                              <BellOff size={12} />
+                            </span>
+                          )}
                           {row.settings.pinned && <Pin size={12} />}
                           {!lastCall &&
                             row.last?.sender?._id === user._id &&
@@ -558,53 +960,150 @@ export function ChatSidebar({
           )}
         </div>
 
-        {/* Floating Circular New Chat / Group FAB */}
-        <div className="chat-fab-wrap" ref={fabWrapRef}>
-          <AnimatePresence>
-            {fabOpen && (
-              <motion.div
-                className="chat-fab-menu"
-                initial={{ opacity: 0, y: 10, scale: 0.94 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.94 }}
-                transition={{ type: "spring", stiffness: 460, damping: 32 }}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFabOpen(false);
-                    onNewChat();
-                  }}
-                >
-                  <MessageSquarePlus size={16} />
-                  <span>New chat</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFabOpen(false);
-                    onNewGroup();
-                  }}
-                >
-                  <Users size={16} />
-                  <span>Create a group</span>
-                </button>
-              </motion.div>
-            )}
-          </AnimatePresence>
-          <motion.button
-            type="button"
-            className={`chat-fab ${fabOpen ? "is-open" : ""}`}
-            whileTap={{ scale: 0.92 }}
-            aria-label="New conversation"
-            aria-expanded={fabOpen}
-            title="New chat or group"
-            onClick={() => setFabOpen((open) => !open)}
-          >
-            <SolidChatPlusIcon />
-          </motion.button>
-        </div>
       </motion.div>
+
+      {/* Floating Circular New Chat / Group FAB (anchored outside sliding sheet) */}
+      <div className="chat-fab-wrap" ref={fabWrapRef}>
+        <AnimatePresence>
+          {fabOpen && (
+            <motion.div
+              className="chat-fab-menu"
+              initial={{ opacity: 0, y: 10, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8, scale: 0.94 }}
+              transition={{ type: "spring", stiffness: 460, damping: 32 }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setFabOpen(false);
+                  onNewChat();
+                }}
+              >
+                <MessageSquarePlus size={16} />
+                <span>New chat</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFabOpen(false);
+                  onNewGroup();
+                }}
+              >
+                <Users size={16} />
+                <span>Create a group</span>
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+        <motion.button
+          type="button"
+          className={`chat-fab ${fabOpen ? "is-open" : ""}`}
+          whileTap={{ scale: 0.92 }}
+          aria-label="New conversation"
+          aria-expanded={fabOpen}
+          title="New chat or group"
+          onClick={() => setFabOpen((open) => !open)}
+        >
+          <SolidChatPlusIcon />
+        </motion.button>
+      </div>
+
+      {/* Mute Duration Picker Modal */}
+      {createPortal(
+        <AnimatePresence>
+          {muteModalTargets && (
+            <motion.div
+              className="mute-modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={muteModalTargets.title}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={(event) => {
+                if (event.target === event.currentTarget)
+                  setMuteModalTargets(null);
+              }}
+            >
+              <motion.div
+                className="mute-modal-card"
+                initial={{ opacity: 0, scale: 0.94, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.94, y: 8 }}
+                transition={{ type: "spring", stiffness: 420, damping: 32 }}
+              >
+                <h3>{muteModalTargets.title}</h3>
+                <p className="mute-modal-sub">
+                  Choose how long to silence alerts for{" "}
+                  {muteModalTargets.ids.length === 1
+                    ? "this chat."
+                    : `${muteModalTargets.ids.length} chats.`}
+                </p>
+
+                <div className="mute-option-list" role="radiogroup">
+                  {MUTE_OPTIONS.map((opt) => {
+                    const selected = muteChoice === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`mute-option-row ${selected ? "is-selected" : ""}`}
+                        onClick={() => setMuteChoice(opt.key)}
+                      >
+                        <span>{opt.label}</span>
+                        <span
+                          className={`mute-radio ${selected ? "is-checked" : ""}`}
+                          aria-hidden="true"
+                        >
+                          {selected && <i />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mute-modal-actions">
+                  <button
+                    type="button"
+                    className="mute-cancel-btn"
+                    onClick={() => setMuteModalTargets(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="cream-pill-btn mute-confirm-btn"
+                    onClick={async () => {
+                      const opt =
+                        MUTE_OPTIONS.find((item) => item.key === muteChoice) ||
+                        MUTE_OPTIONS[0];
+                      const until =
+                        opt.durationMs === null
+                          ? "always"
+                          : Date.now() + opt.durationMs;
+                      const ids = muteModalTargets.ids;
+                      setMuteModalTargets(null);
+                      await onBulkMute?.(ids, {
+                        muted: true,
+                        until,
+                        label: opt.label,
+                      });
+                      exitSelection();
+                    }}
+                  >
+                    Mute
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
     </aside>
   );
 }

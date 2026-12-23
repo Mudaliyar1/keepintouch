@@ -16,6 +16,7 @@ import {
   MicOff,
   Minimize2,
   Phone,
+  PhoneIncoming,
   PhoneOff,
   PictureInPicture2,
   Share2,
@@ -543,7 +544,7 @@ export function CallsProvider({ children }) {
     const incoming = (row) => {
       clearStale();
       if (!current.current) {
-        setMinimized(true);
+        setMinimized(false);
         update({ ...row, direction: "incoming" });
         if (document.hidden && !hasActivePushSubscription()) {
           showLocalNotification(
@@ -1011,125 +1012,126 @@ export function CallsProvider({ children }) {
     setMinimized(true);
     if (!location.pathname.startsWith("/app/chats/")) navigate(`/app/chats/${call.conversation}`);
   }
+  const compactStatus = call?.otherDevice
+    ? clock
+    : call?.status === "answered"
+      ? connectionLost
+        ? "Reconnecting…"
+        : connection === "connected"
+          ? clock
+          : "Connecting…"
+      : !canSignal
+        ? "Offline…"
+        : call?.direction === "incoming"
+          ? "Incoming…"
+          : call?.recipientReachable !== false
+            ? "Ringing…"
+            : "Calling…";
+  const isIncomingRinging =
+    Boolean(call) &&
+    !call.otherDevice &&
+    call.status === "ringing" &&
+    call.direction === "incoming";
+
   return (
     <Context.Provider value={{ start }}>
       {call && minimized && (
-        <div
-          className={`call-top-bar ${call.status === "answered" ? "is-live" : ""}`}
+        <motion.div
+          className={`call-island-pill ${call.status === "answered" ? "is-live" : ""}`}
           role="region"
           aria-label="Ongoing call"
+          initial={{ opacity: 0, y: -16, scale: 0.94 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ type: "spring", stiffness: 420, damping: 32 }}
         >
           <button
             type="button"
-            className="call-top-info"
+            className="call-island-info"
             onClick={() => setMinimized(false)}
-            title="Open call screen"
+            title="Return to call"
           >
-            <span className="call-top-dot" aria-hidden="true" />
-            <Phone size={15} />
-            <strong>{call.peer?.name || "Your contact"}</strong>
-            <span>
-              {call.type === "video" ? "Video call" : "Voice call"} ·{" "}
-              {statusText}
+            <span className="call-island-dot" aria-hidden="true" />
+            <span className="call-island-icon" aria-hidden="true">
+              {call.type === "video" ? <Video size={14} /> : <Phone size={14} />}
             </span>
+            <strong className="call-island-name">
+              {call.peer?.name || "Your contact"}
+            </strong>
+            <span className="call-island-status">{compactStatus}</span>
           </button>
-          <div className="call-top-actions">
+
+          <div className="call-island-actions">
             {call.otherDevice ? (
               <>
                 <button
                   type="button"
-                  className="call-top-btn"
+                  className="call-island-btn"
                   onClick={() => setMinimized(false)}
                   aria-label="Open call details"
                 >
-                  <Maximize2 size={15} />
+                  <Maximize2 size={14} />
                 </button>
                 <button
                   type="button"
-                  className="call-top-btn decline"
+                  className="call-island-btn is-end"
                   onClick={() => cleanup()}
                   aria-label="Dismiss notice"
                 >
-                  Dismiss
+                  <PhoneOff size={14} />
                 </button>
               </>
             ) : (
               <>
-                {!audioReady &&
-                  ringingTone &&
-                  preferences.ringtoneVolume !== 0 &&
-                  (ringingTone !== "incoming"
-                    ? preferences.callTones !== false
-                    : preferences.ringtone !== "silent") && (
-                    <button
-                      type="button"
-                      className="call-top-btn"
-                      onClick={() =>
-                        unlockCallAudio().then(setAudioReady).catch(showError)
-                      }
-                      aria-label="Enable call sound"
-                    >
-                      <Volume2 size={15} />
-                    </button>
-                  )}
-                {call.status === "ringing" && call.direction === "incoming" ? (
+                {isIncomingRinging ? (
                   <button
                     type="button"
-                    className="call-top-btn accept"
+                    className="call-island-btn is-accept"
                     onClick={accept}
                     aria-label="Accept call"
                     disabled={working || !online}
                   >
-                    <Phone size={15} />
-                    <span>Accept</span>
+                    {call.type === "video" ? (
+                      <Video size={14} />
+                    ) : (
+                      <Phone size={14} />
+                    )}
                   </button>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="call-top-btn"
-                      onClick={toggleMute}
-                      aria-label={muted ? "Unmute" : "Mute"}
-                    >
-                      {muted ? <MicOff size={15} /> : <Mic size={15} />}
-                    </button>
-                    {call.type === "video" && (
-                      <button
-                        type="button"
-                        className="call-top-btn"
-                        onClick={toggleCamera}
-                        aria-label="Toggle camera"
-                      >
-                        {camera ? <Camera size={15} /> : <CameraOff size={15} />}
-                      </button>
-                    )}
-                  </>
+                  <button
+                    type="button"
+                    className={`call-island-btn ${muted ? "is-muted" : ""}`}
+                    onClick={toggleMute}
+                    aria-label={muted ? "Unmute" : "Mute"}
+                  >
+                    {muted ? <MicOff size={14} /> : <Mic size={14} />}
+                  </button>
                 )}
                 <button
                   type="button"
-                  className="call-top-btn"
+                  className="call-island-btn"
                   onClick={() => setMinimized(false)}
-                  aria-label="Open call"
+                  aria-label="Expand call"
+                  title="Expand"
                 >
-                  <Maximize2 size={15} />
+                  <Maximize2 size={14} />
                 </button>
                 <button
                   type="button"
-                  className="call-top-btn decline"
-                  onClick={() =>
-                    end(call.status === "ringing" && call.direction === "incoming")
-                  }
-                  aria-label="End or reject call"
+                  className="call-island-btn is-end"
+                  onClick={() => end(isIncomingRinging)}
+                  aria-label="End call"
+                  title="End"
                 >
-                  <PhoneOff size={15} />
+                  <PhoneOff size={14} />
                 </button>
               </>
             )}
           </div>
-          {!call.otherDevice && !(call.type === "video" && call.status === "answered") && (
-            <audio ref={remoteVideo} autoPlay />
-          )}
-        </div>
+          {!call.otherDevice &&
+            !(call.type === "video" && call.status === "answered") && (
+              <audio ref={remoteVideo} autoPlay muted={!speakerOn} />
+            )}
+        </motion.div>
       )}
       {children}
       {call && (!minimized || (!call.otherDevice && call.type === "video" && call.status === "answered")) && (
@@ -1312,30 +1314,45 @@ export function CallsProvider({ children }) {
               <header className="vc-topbar">
                 <button
                   type="button"
-                  className="vc-top-btn"
+                  className={isIncomingRinging ? "vc-top-btn is-compact" : "vc-top-btn"}
                   onClick={backToChats}
                   aria-label="Minimize call"
                   title="Minimize"
                 >
-                  <Minimize2 size={18} />
+                  <Minimize2 size={17} />
                 </button>
-                <div className="vc-title-stack">
-                  <h2>{call.peer?.name || "Your contact"}</h2>
+                {isIncomingRinging ? (
                   <span
-                    role="status"
-                    className={`vc-status ${call.status === "answered" && !connectionLost ? "is-connected" : ""}`}
+                    className={`vc-type-badge ${call.type === "video" ? "is-video" : "is-voice"}`}
                   >
-                    {call.status === "answered" && !connectionLost
-                      ? clock
-                      : call.status === "ringing"
-                        ? call.direction === "incoming"
-                          ? `Incoming ${call.type} call`
-                          : call.recipientReachable !== false
+                    {call.type === "video" ? (
+                      <Video size={14} />
+                    ) : (
+                      <PhoneIncoming size={14} />
+                    )}
+                    <span>
+                      {call.type === "video"
+                        ? "Incoming video call"
+                        : "Incoming voice call"}
+                    </span>
+                  </span>
+                ) : (
+                  <div className="vc-title-stack">
+                    <h2>{call.peer?.name || "Your contact"}</h2>
+                    <span
+                      role="status"
+                      className={`vc-status ${call.status === "answered" && !connectionLost ? "is-connected" : ""}`}
+                    >
+                      {call.status === "answered" && !connectionLost
+                        ? clock
+                        : call.status === "ringing"
+                          ? call.recipientReachable !== false
                             ? "Ringing…"
                             : "Calling…"
-                        : statusText}
-                  </span>
-                </div>
+                          : statusText}
+                    </span>
+                  </div>
+                )}
                 <span
                   className={`vc-net-indicator ${canSignal ? "is-ok" : "is-warn"}`}
                   title={canSignal ? "Connected" : "Reconnecting"}
@@ -1382,6 +1399,16 @@ export function CallsProvider({ children }) {
                     <Avatar person={call.peer} size={190} />
                   </div>
                 </div>
+                {isIncomingRinging && (
+                  <div className="vc-incoming-identity">
+                    <h1>{call.peer?.name || "Your contact"}</h1>
+                    <span>
+                      {call.peer?.username
+                        ? `@${call.peer.username} · Ringing…`
+                        : "Ringing…"}
+                    </span>
+                  </div>
+                )}
                 {!call.otherDevice && <audio ref={remoteVideo} autoPlay muted={!speakerOn} />}
               </div>
 
@@ -1398,17 +1425,17 @@ export function CallsProvider({ children }) {
                       Dismiss
                     </button>
                   </div>
-                ) : call.status === "ringing" && call.direction === "incoming" ? (
+                ) : isIncomingRinging ? (
                   <div className="vc-incoming-grid">
                     <div className="vc-ctrl-item">
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className="vc-circle-btn is-decline"
+                        className="vc-circle-btn is-incoming-action is-decline"
                         onClick={() => end(true)}
                         aria-label="Decline call"
                       >
-                        <PhoneOff size={24} />
+                        <PhoneOff size={26} />
                       </motion.button>
                       <span>Decline</span>
                     </div>
@@ -1416,12 +1443,28 @@ export function CallsProvider({ children }) {
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className="vc-circle-btn is-accept"
+                        animate={{
+                          scale: [1, 1.07, 1],
+                        }}
+                        transition={{
+                          duration: 1.6,
+                          repeat: Infinity,
+                          ease: "easeInOut",
+                        }}
+                        className={`vc-circle-btn is-incoming-action ${call.type === "video" ? "is-accept-video" : "is-accept"}`}
                         onClick={accept}
-                        aria-label="Accept call"
+                        aria-label={
+                          call.type === "video"
+                            ? "Accept video call"
+                            : "Accept voice call"
+                        }
                         disabled={working || !online}
                       >
-                        <Phone size={24} />
+                        {call.type === "video" ? (
+                          <Video size={26} />
+                        ) : (
+                          <Phone size={26} />
+                        )}
                       </motion.button>
                       <span>Accept</span>
                     </div>

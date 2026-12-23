@@ -4,6 +4,7 @@ import { useDispatch, useSelector } from "react-redux";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Bell,
+  Heart,
   Moon,
   Monitor,
   Sun,
@@ -160,8 +161,15 @@ export function Toast() {
             navigate(target);
           }}
         >
-          <span className="dynamic-island-icon" aria-hidden="true">
-            <Bell size={15} />
+          <span
+            className={`dynamic-island-icon ${message.kind === "reaction" ? "is-reaction" : ""}`}
+            aria-hidden="true"
+          >
+            {message.kind === "reaction" ? (
+              <Heart size={15} fill="currentColor" strokeWidth={0} />
+            ) : (
+              <Bell size={15} />
+            )}
           </span>
           <span className="dynamic-island-copy">
             <strong>{message.title}</strong>

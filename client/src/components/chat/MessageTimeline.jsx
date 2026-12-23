@@ -27,9 +27,12 @@ export function MessageTimeline({
   onRetryHistory,
   onAction,
   onReply,
+  onQuickReact,
   onJumpToMessage,
   highlightedId,
   onOpenImage,
+  onOpenVideo,
+  onOpenDocument,
   selected,
   onSelect,
   onRedial,
@@ -135,11 +138,17 @@ export function MessageTimeline({
                     reply={messages.find((item) => item._id === row.replyTo)}
                     onAction={onAction}
                     onReply={onReply}
+                    onQuickReact={onQuickReact}
                     onJumpToMessage={onJumpToMessage}
                     isHighlighted={highlightedId === row._id}
                     onOpenImage={onOpenImage}
+                    onOpenVideo={onOpenVideo}
+                    onOpenDocument={onOpenDocument}
                     selected={selected.includes(row._id)}
                     selectionActive={selected.length > 0}
+                    showQuickReact={
+                      selected.length === 1 && selected[0] === row._id
+                    }
                     onSelect={onSelect}
                     showAuthor={isGroup && !sameAsPrev}
                     showMeta={!sameAsNext}

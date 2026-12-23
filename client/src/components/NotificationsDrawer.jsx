@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Bell,
   CheckCheck,
   ChevronDown,
+  Heart,
   Megaphone,
   MessageCircle,
   Phone,
@@ -12,10 +14,18 @@ import {
   X,
 } from "lucide-react";
 import { useData } from "../hooks/useData";
-import { request, showError, socket, store, toast } from "../store";
+import {
+  markLocalNotificationsRead,
+  request,
+  showError,
+  socket,
+  store,
+  toast,
+} from "../store";
 import { dateText } from "./common";
 
 function iconForKind(kind) {
+  if (kind === "reaction") return Heart;
   if (kind === "calls") return Phone;
   if (kind === "requests") return Users;
   if (kind === "announcement") return Megaphone;
@@ -193,10 +203,20 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
     "/users/notifications",
     [],
   );
+  const localNotifications = useSelector(
+    (state) => state.localNotifications || [],
+  );
   const navigate = useNavigate();
   const [earlierOpen, setEarlierOpen] = useState(false);
 
-  const unreadCount = data.filter((row) => !row.readAt).length;
+  const combined = useMemo(() => {
+    const merged = [...localNotifications, ...data];
+    return merged.sort(
+      (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
+    );
+  }, [localNotifications, data]);
+
+  const unreadCount = combined.filter((row) => !row.readAt).length;
 
   useEffect(() => {
     const onNotice = () => reload();
@@ -207,7 +227,7 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
   const { newGroups, earlierGroups, earlierCount } = useMemo(() => {
     const recent = [];
     const earlier = [];
-    for (const row of data) {
+    for (const row of combined) {
       if (!row.readAt || isToday(row.createdAt)) recent.push(row);
       else earlier.push(row);
     }
@@ -216,10 +236,11 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
       earlierGroups: groupConsecutiveMessages(earlier),
       earlierCount: earlier.length,
     };
-  }, [data]);
+  }, [combined]);
 
   async function markAllRead() {
     try {
+      store.dispatch(markLocalNotificationsRead());
       await request("post", "/users/notifications/read");
       setData((rows) =>
         rows.map((row) => ({
@@ -236,7 +257,11 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
   function handleOpen(row) {
     const target = row.link || "/app/chats";
     if (!row.readAt) {
-      request("post", "/users/notifications/read").catch(() => {});
+      if (row.isLocal) {
+        store.dispatch(markLocalNotificationsRead());
+      } else {
+        request("post", "/users/notifications/read").catch(() => {});
+      }
     }
     onNavigate?.();
     navigate(target);
@@ -290,7 +315,7 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
       </header>
 
       <div className={darkDrawer ? "notif-drawer-scroll" : "notif-list-body"}>
-        {loading && !data.length ? (
+        {loading && !combined.length ? (
           <div className="skeleton-list">
             {[0, 1, 2].map((idx) => (
               <div className="skeleton-row" key={idx}>
@@ -309,7 +334,7 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
               Retry
             </button>
           </div>
-        ) : !data.length ? (
+        ) : !combined.length ? (
           <div className="notif-empty">
             <span className="notif-empty-icon">
               <Bell size={22} />

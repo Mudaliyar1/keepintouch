@@ -1,9 +1,9 @@
-import React from "react";
+import React, { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Paperclip, Reply, Send, Smile, X } from "lucide-react";
 import { VoiceRecorder } from "../VoiceRecorder";
 import { LocalAttachmentPreview } from "./MessageBubble";
-import { QUICK_EMOJIS } from "./chatUtils";
+import { QUICK_EMOJIS, formatMessagePreview } from "./chatUtils";
 
 export function ChatComposer({
   text,
@@ -30,6 +30,8 @@ export function ChatComposer({
   onAcceptRequest,
   onReconnect,
 }) {
+  const [voiceActive, setVoiceActive] = useState(false);
+
   if (directDisconnected) {
     return (
       <div className="composer-shell">
@@ -65,7 +67,16 @@ export function ChatComposer({
 
   return (
     <div className="composer-shell">
-      <form className="composer" onSubmit={onSubmit}>
+      <form
+        className="composer"
+        onSubmit={(event) => {
+          if (voiceActive) {
+            event.preventDefault();
+            return;
+          }
+          onSubmit(event);
+        }}
+      >
         {/* Single unified docked container wrapping reply/attachment preview + input row */}
         <div className="composer-dock">
           <AnimatePresence initial={false}>
@@ -97,7 +108,7 @@ export function ChatComposer({
                       </strong>
                     </span>
                     <span className="composer-reply-text">
-                      {reply.text || reply.media?.filename || "Attachment"}
+                      {formatMessagePreview(reply).text || "Attachment"}
                     </span>
                   </div>
                   <button
@@ -150,75 +161,84 @@ export function ChatComposer({
             )}
           </AnimatePresence>
 
-          <div className="composer-pill">
+          <div className={`composer-pill ${voiceActive ? "is-voice-active" : ""}`}>
             <input ref={fileRef} type="file" hidden onChange={onFileChange} />
-            <VoiceRecorder disabled={uploading} send={onUploadVoice} lavender />
-            <textarea
-              ref={textareaRef}
-              value={text}
-              onChange={(event) => onType(event.target.value)}
-              placeholder="Message…"
-              rows={1}
-              aria-label="Message"
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  onSubmit(event);
-                }
-              }}
+            <VoiceRecorder
+              disabled={uploading}
+              send={onUploadVoice}
+              lavender
+              onActiveChange={setVoiceActive}
             />
-            <div className="composer-tools">
-              <div className="emoji-wrap">
-                <button
-                  type="button"
-                  className="icon-button composer-tool-btn"
-                  onClick={onToggleEmoji}
-                  aria-label="Emoji selector"
-                >
-                  <Smile size={19} />
-                </button>
-                <AnimatePresence>
-                  {emoji && (
-                    <motion.div
-                      className="emoji-popover"
-                      initial={{ opacity: 0, scale: 0.94, y: 6 }}
-                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                      exit={{ opacity: 0, scale: 0.94, y: 6 }}
-                      transition={{ duration: 0.14 }}
+            {!voiceActive && (
+              <>
+                <textarea
+                  ref={textareaRef}
+                  value={text}
+                  onChange={(event) => onType(event.target.value)}
+                  placeholder="Message…"
+                  rows={1}
+                  aria-label="Message"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      onSubmit(event);
+                    }
+                  }}
+                />
+                <div className="composer-tools">
+                  <div className="emoji-wrap">
+                    <button
+                      type="button"
+                      className="icon-button composer-tool-btn"
+                      onClick={onToggleEmoji}
+                      aria-label="Emoji selector"
                     >
-                      {QUICK_EMOJIS.map((value) => (
-                        <button
-                          type="button"
-                          key={value}
-                          onClick={() => onPickEmoji(value)}
+                      <Smile size={19} />
+                    </button>
+                    <AnimatePresence>
+                      {emoji && (
+                        <motion.div
+                          className="emoji-popover"
+                          initial={{ opacity: 0, scale: 0.94, y: 6 }}
+                          animate={{ opacity: 1, scale: 1, y: 0 }}
+                          exit={{ opacity: 0, scale: 0.94, y: 6 }}
+                          transition={{ duration: 0.14 }}
                         >
-                          {value}
-                        </button>
-                      ))}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-              <button
-                type="button"
-                className="icon-button composer-tool-btn"
-                onClick={() => fileRef.current?.click()}
-                aria-label="Attach file"
-              >
-                <Paperclip size={19} />
-              </button>
-            </div>
-            <motion.button
-              type="submit"
-              onPointerDown={(event) => event.preventDefault()}
-              onMouseDown={(event) => event.preventDefault()}
-              whileTap={{ scale: 0.93 }}
-              className="send-button"
-              disabled={uploading || (!text.trim() && !file)}
-              aria-label="Send message"
-            >
-              <Send size={18} />
-            </motion.button>
+                          {QUICK_EMOJIS.map((value) => (
+                            <button
+                              type="button"
+                              key={value}
+                              onClick={() => onPickEmoji(value)}
+                            >
+                              {value}
+                            </button>
+                          ))}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-button composer-tool-btn"
+                    onClick={() => fileRef.current?.click()}
+                    aria-label="Attach file"
+                  >
+                    <Paperclip size={19} />
+                  </button>
+                </div>
+                <motion.button
+                  type="submit"
+                  onPointerDown={(event) => event.preventDefault()}
+                  onMouseDown={(event) => event.preventDefault()}
+                  whileTap={{ scale: 0.93 }}
+                  className="send-button"
+                  disabled={uploading || (!text.trim() && !file)}
+                  aria-label="Send message"
+                >
+                  <Send size={18} />
+                </motion.button>
+              </>
+            )}
           </div>
         </div>
       </form>
