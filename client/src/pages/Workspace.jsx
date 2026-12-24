@@ -46,6 +46,7 @@ import {
   dateText,
 } from "../components/common";
 import { NotificationsList } from "../components/NotificationsDrawer";
+import { NotificationPromptModal } from "../components/NotificationPromptModal";
 import { PasswordField } from "./Auth";
 import { useData, action } from "../hooks/useData";
 import { useCalls } from "../components/Calls";
@@ -87,29 +88,6 @@ export function WorkspaceLayout() {
     location.pathname === "/app/groups" ||
     location.pathname === "/app/connections" ||
     location.pathname === "/app/calls";
-  const [askPush, setAskPush] = useState(
-    () =>
-      notificationSupported() &&
-      Notification.permission === "default" &&
-      !localStorage.getItem("kit-push-dismissed"),
-  );
-
-  async function turnOnPush() {
-    try {
-      const result = await syncPushSubscription(true);
-      setAskPush(false);
-      store.dispatch(
-        toast(
-          result.mode === "push"
-            ? "Push notifications enabled for messages and calls"
-            : "Browser notifications enabled",
-        ),
-      );
-    } catch (err) {
-      if (Notification.permission === "denied") setAskPush(false);
-      showError(err);
-    }
-  }
 
   return (
     <div className={`workspace ${inActiveChat ? "in-active-chat" : ""}`}>
@@ -171,35 +149,9 @@ export function WorkspaceLayout() {
       </aside>
 
       <main className="workspace-main">
-        {askPush && (
-          <div className="push-prompt" role="region" aria-label="Notifications">
-            <span>
-              Enable notifications for incoming messages and calls.
-            </span>
-            <div className="push-prompt-actions">
-              <button
-                type="button"
-                className="cream-pill-btn btn-sm-pill"
-                onClick={turnOnPush}
-              >
-                Enable
-              </button>
-              <button
-                type="button"
-                className="dark-circle-btn"
-                aria-label="Dismiss notification prompt"
-                onClick={() => {
-                  localStorage.setItem("kit-push-dismissed", "1");
-                  setAskPush(false);
-                }}
-              >
-                <X size={15} />
-              </button>
-            </div>
-          </div>
-        )}
         <Outlet />
       </main>
+      <NotificationPromptModal />
 
       {/* Signature Floating Obsidian Pill Bottom Nav (Mobile / Compact — top-level tabs only) */}
       {showBottomNav && (
@@ -828,7 +780,7 @@ const settingsSections = [
   [
     "security",
     "Security",
-    "Email, password, phone, and account deletion",
+    "Email, password, and account deletion",
     ShieldCheck,
   ],
   [

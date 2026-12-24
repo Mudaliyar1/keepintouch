@@ -44,6 +44,7 @@ import {
   formatMessagePreview,
   isDocumentMedia,
   isPdfMedia,
+  isVoiceMedia,
   timeOf,
 } from "./chatUtils";
 
@@ -84,13 +85,17 @@ function groupReactions(reactions = []) {
   return Array.from(map.entries()).map(([emoji, count]) => ({ emoji, count }));
 }
 
-function VoiceNotePlayer({ url, mediaId }) {
+const VOICE_SPEEDS = [1, 1.5, 2];
+
+function VoiceNotePlayer({ url, mediaId, initialDuration = 0, uploading = false }) {
   const audioRef = useRef(null);
   const [playing, setPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [duration, setDuration] = useState(initialDuration || 0);
+  const [speedIndex, setSpeedIndex] = useState(0);
   const [error, setError] = useState(false);
 
+  const speed = VOICE_SPEEDS[speedIndex];
   const bars = useMemo(() => buildWaveformBars(mediaId), [mediaId]);
   const progress = duration > 0 ? Math.min(1, current / duration) : 0;
 
@@ -98,8 +103,17 @@ function VoiceNotePlayer({ url, mediaId }) {
     setError(false);
     setPlaying(false);
     setCurrent(0);
-    setDuration(0);
-  }, [url]);
+    setDuration(initialDuration || 0);
+  }, [url, initialDuration]);
+
+  function cycleSpeed(event) {
+    event.stopPropagation();
+    const nextIndex = (speedIndex + 1) % VOICE_SPEEDS.length;
+    setSpeedIndex(nextIndex);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = VOICE_SPEEDS[nextIndex];
+    }
+  }
 
   if (!url) {
     return (
@@ -132,6 +146,7 @@ function VoiceNotePlayer({ url, mediaId }) {
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
+      audio.playbackRate = speed;
       audio.play().catch(() => setError(true));
     } else {
       audio.pause();
@@ -150,7 +165,7 @@ function VoiceNotePlayer({ url, mediaId }) {
 
   return (
     <div
-      className="vn-player"
+      className={`vn-player ${uploading ? "is-uploading" : ""}`}
       onClick={(event) => event.stopPropagation()}
       onPointerDown={(event) => event.stopPropagation()}
     >
@@ -161,13 +176,17 @@ function VoiceNotePlayer({ url, mediaId }) {
         onLoadedMetadata={(event) => {
           const d = event.currentTarget.duration;
           if (Number.isFinite(d) && d > 0) setDuration(d);
+          event.currentTarget.playbackRate = speed;
         }}
         onDurationChange={(event) => {
           const d = event.currentTarget.duration;
           if (Number.isFinite(d) && d > 0) setDuration(d);
         }}
         onTimeUpdate={(event) => setCurrent(event.currentTarget.currentTime)}
-        onPlay={() => setPlaying(true)}
+        onPlay={(event) => {
+          event.currentTarget.playbackRate = speed;
+          setPlaying(true);
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => {
           setPlaying(false);
@@ -230,6 +249,16 @@ function VoiceNotePlayer({ url, mediaId }) {
       <span className="vn-duration">
         {formatVoiceDuration(playing || current > 0 ? current : duration)}
       </span>
+
+      <button
+        type="button"
+        className={`vn-speed-pill ${speed > 1 ? "is-boosted" : ""}`}
+        aria-label={`Playback speed ${speed}x`}
+        title="Change playback speed"
+        onClick={cycleSpeed}
+      >
+        {speed}×
+      </button>
     </div>
   );
 }
@@ -399,12 +428,17 @@ export function Attachment({
   media,
   sender,
   createdAt,
+  uploading = false,
   onOpenImage,
   onOpenVideo,
   onOpenDocument,
 }) {
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(media.localUrl || "");
   useEffect(() => {
+    if (media.localUrl) {
+      setUrl(media.localUrl);
+      return;
+    }
     let alive = true;
     request("get", `/media/${media._id}`)
       .then((data) => {
@@ -414,7 +448,21 @@ export function Attachment({
     return () => {
       alive = false;
     };
-  }, [media._id]);
+  }, [media._id, media.localUrl]);
+
+  // Always check voice/audio FIRST so audio-only WebM blobs never flash as video cards
+  if (isVoiceMedia(media)) {
+    return (
+      <div className="attachment attachment-voice-wrap">
+        <VoiceNotePlayer
+          url={url}
+          mediaId={media._id}
+          initialDuration={media.duration || 0}
+          uploading={uploading}
+        />
+      </div>
+    );
+  }
 
   if (media.mime?.startsWith("image/")) {
     return (
@@ -439,14 +487,6 @@ export function Attachment({
         ) : (
           <div className="attachment-img-skeleton" aria-hidden="true" />
         )}
-      </div>
-    );
-  }
-
-  if (media.mime?.startsWith("audio/") || media.category === "voice") {
-    return (
-      <div className="attachment attachment-voice-wrap">
-        <VoiceNotePlayer url={url} mediaId={media._id} />
       </div>
     );
   }
@@ -969,6 +1009,10 @@ function SingleSelectReactionPill({
 
   if (!message || message.deletedAt || message.state) return null;
 
+  const stopEvent = (event) => {
+    event.stopPropagation();
+  };
+
   return createPortal(
     <motion.div
       ref={pillRef}
@@ -984,16 +1028,30 @@ function SingleSelectReactionPill({
       animate={{ opacity: 1, scale: 1, y: 0 }}
       exit={{ opacity: 0, scale: 0.9, y: coords.placedBelow ? -4 : 4 }}
       transition={{ type: "spring", stiffness: 460, damping: 32 }}
-      onClick={(event) => event.stopPropagation()}
-      onPointerDown={(event) => event.stopPropagation()}
+      onClick={stopEvent}
+      onPointerDown={stopEvent}
+      onMouseDown={stopEvent}
+      onTouchStart={stopEvent}
     >
-      <div className="msg-float-react-pill">
+      <div
+        className="msg-float-react-pill"
+        onClick={stopEvent}
+        onPointerDown={stopEvent}
+        onMouseDown={stopEvent}
+        onTouchStart={stopEvent}
+      >
         {FLOAT_REACTIONS.map((emoji) => (
           <button
             key={emoji}
             type="button"
             aria-label={`React with ${emoji}`}
-            onClick={() => onQuickReact?.(message, emoji)}
+            onPointerDown={stopEvent}
+            onMouseDown={stopEvent}
+            onTouchStart={stopEvent}
+            onClick={(event) => {
+              event.stopPropagation();
+              onQuickReact?.(message, emoji);
+            }}
           >
             {emoji}
           </button>
@@ -1002,18 +1060,37 @@ function SingleSelectReactionPill({
           type="button"
           className="react-plus-btn"
           aria-label="More emojis"
-          onClick={() => setShowMore((prev) => !prev)}
+          aria-expanded={showMore}
+          onPointerDown={stopEvent}
+          onMouseDown={stopEvent}
+          onTouchStart={stopEvent}
+          onClick={(event) => {
+            event.stopPropagation();
+            setShowMore((prev) => !prev);
+          }}
         >
           <Plus size={15} />
         </button>
       </div>
       {showMore && (
-        <div className="msg-float-extra-emojis">
+        <div
+          className="msg-float-extra-emojis"
+          onClick={stopEvent}
+          onPointerDown={stopEvent}
+          onMouseDown={stopEvent}
+          onTouchStart={stopEvent}
+        >
           {QUICK_EMOJIS.map((emoji) => (
             <button
               key={emoji}
               type="button"
-              onClick={() => onQuickReact?.(message, emoji)}
+              onPointerDown={stopEvent}
+              onMouseDown={stopEvent}
+              onTouchStart={stopEvent}
+              onClick={(event) => {
+                event.stopPropagation();
+                onQuickReact?.(message, emoji);
+              }}
             >
               {emoji}
             </button>
@@ -1089,16 +1166,16 @@ export function MessageBubble({
     !message.text &&
     !message.forwarded;
 
-  const isVideoOnly =
+  const isVoiceOnly =
     !message.deletedAt &&
-    message.media?.mime?.startsWith("video/") &&
+    isVoiceMedia(message.media) &&
     !message.text &&
     !message.forwarded;
 
-  const isVoiceOnly =
+  const isVideoOnly =
     !message.deletedAt &&
-    (message.media?.mime?.startsWith("audio/") ||
-      message.media?.category === "voice") &&
+    !isVoiceMedia(message.media) &&
+    message.media?.mime?.startsWith("video/") &&
     !message.text &&
     !message.forwarded;
 
@@ -1145,9 +1222,10 @@ export function MessageBubble({
     : "";
 
   return (
-    <div
-      ref={bandRef}
-      className={`msg-select-band ${selected ? "is-selected" : ""} ${selectionActive ? "is-selection-mode" : ""}`}
+    <>
+      <div
+        ref={bandRef}
+        className={`msg-select-band ${selected ? "is-selected" : ""} ${selectionActive ? "is-selection-mode" : ""}`}
       onClickCapture={(event) => {
         if (!selectionActive || message.state) return;
         if (Date.now() - heldAt.current < 450) {
@@ -1266,6 +1344,7 @@ export function MessageBubble({
                       media={message.media}
                       sender={sender}
                       createdAt={message.createdAt}
+                      uploading={message.state === "sending"}
                       onOpenImage={onOpenImage}
                       onOpenVideo={onOpenVideo}
                       onOpenDocument={onOpenDocument}
@@ -1342,18 +1421,19 @@ export function MessageBubble({
           )}
         </div>
       )}
-      <AnimatePresence>
-        {showQuickReact && selected && (
-          <SingleSelectReactionPill
-            anchorRef={bubbleAnchorRef}
-            rowRef={bandRef}
-            message={message}
-            own={own}
-            onQuickReact={onQuickReact}
-          />
-        )}
-      </AnimatePresence>
       </motion.div>
     </div>
+    <AnimatePresence>
+      {showQuickReact && selected && (
+        <SingleSelectReactionPill
+          anchorRef={bubbleAnchorRef}
+          rowRef={bandRef}
+          message={message}
+          own={own}
+          onQuickReact={onQuickReact}
+        />
+      )}
+    </AnimatePresence>
+    </>
   );
 }

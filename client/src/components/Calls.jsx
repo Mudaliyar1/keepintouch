@@ -5,7 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   Camera,
   CameraOff,
@@ -22,6 +22,7 @@ import {
   Share2,
   SwitchCamera,
   Video,
+  VideoOff,
   Volume2,
   VolumeX,
   Wifi,
@@ -79,6 +80,8 @@ export function CallsProvider({ children }) {
   const disconnectTimer = useRef(null);
   const [stream, setStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
+  const [remoteTrackTick, setRemoteTrackTick] = useState(0);
+  const pipAudioRef = useRef(null);
   const [connection, setConnection] = useState("Connecting");
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
@@ -88,6 +91,15 @@ export function CallsProvider({ children }) {
   const facingModeRef = useRef("user");
   const [duration, setDuration] = useState(0);
   const [dockPos, setDockPos] = useState(null);
+  const [pipCorner, setPipCorner] = useState("top-right");
+  const pipDidDragRef = useRef(false);
+  const pipDraggingRef = useRef(false);
+  const [voicePos, setVoicePos] = useState(null);
+  const [voiceEdge, setVoiceEdge] = useState("right");
+  const voiceRef = useRef(null);
+  const voiceDragRef = useRef(null);
+  const voiceDidDragRef = useRef(false);
+  const voiceDraggingRef = useRef(false);
   const dockRef = useRef(null);
   const dragRef = useRef(null);
   const localVideo = useRef(null);
@@ -744,12 +756,51 @@ export function CallsProvider({ children }) {
   }, [stream, call?.status, minimized]);
   useEffect(() => {
     const el = remoteVideo.current;
-    if (!el) return;
-    el.srcObject = remoteStream;
-    const keepPlaying = () => el.play?.().catch(() => {});
-    el.addEventListener("leavepictureinpicture", keepPlaying);
-    return () => el.removeEventListener("leavepictureinpicture", keepPlaying);
+    if (el) {
+      if (el.srcObject !== remoteStream) el.srcObject = remoteStream;
+      if (remoteStream) el.play?.().catch(() => {});
+      const keepPlaying = () => el.play?.().catch(() => {});
+      el.addEventListener("leavepictureinpicture", keepPlaying);
+      return () => el.removeEventListener("leavepictureinpicture", keepPlaying);
+    }
   }, [remoteStream, call?.status, minimized]);
+  useEffect(() => {
+    const audioEl = pipAudioRef.current;
+    if (!audioEl) return;
+    if (audioEl.srcObject !== remoteStream) audioEl.srcObject = remoteStream;
+    if (remoteStream) audioEl.play?.().catch(() => {});
+  }, [remoteStream, minimized, call?.status, speakerOn]);
+  useEffect(() => {
+    if (!remoteStream) return;
+    const bump = () => setRemoteTrackTick((n) => n + 1);
+    const bindTrack = (track) => {
+      track.addEventListener("ended", bump);
+      track.addEventListener("mute", bump);
+      track.addEventListener("unmute", bump);
+    };
+    const unbindTrack = (track) => {
+      track.removeEventListener("ended", bump);
+      track.removeEventListener("mute", bump);
+      track.removeEventListener("unmute", bump);
+    };
+    const tracks = remoteStream.getVideoTracks?.() || [];
+    tracks.forEach(bindTrack);
+    const onAdd = (event) => {
+      if (event.track?.kind === "video") bindTrack(event.track);
+      bump();
+    };
+    const onRemove = (event) => {
+      if (event.track?.kind === "video") unbindTrack(event.track);
+      bump();
+    };
+    remoteStream.addEventListener?.("addtrack", onAdd);
+    remoteStream.addEventListener?.("removetrack", onRemove);
+    return () => {
+      tracks.forEach(unbindTrack);
+      remoteStream.removeEventListener?.("addtrack", onAdd);
+      remoteStream.removeEventListener?.("removetrack", onRemove);
+    };
+  }, [remoteStream]);
   useEffect(() => {
     if (!call || call.otherDevice || call.status !== "answered") {
       clearMediaSession();
@@ -961,29 +1012,139 @@ export function CallsProvider({ children }) {
           : call?.recipientReachable !== false
             ? "Ringing…"
             : "Waiting for contact to connect…";
+  function getCornerCoords(corner, width, height) {
+    const marginX = 14;
+    const topSafe = 14;
+    const bottomSafe = 92;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left =
+      corner === "top-left" || corner === "bottom-left"
+        ? marginX
+        : Math.max(marginX, vw - width - marginX);
+    const top =
+      corner === "top-left" || corner === "top-right"
+        ? topSafe
+        : Math.max(topSafe, vh - height - bottomSafe);
+    return { x: left, y: top };
+  }
+  function getVoiceSnapCoords(edge, y, width, height) {
+    const marginX = 14;
+    const topSafe = 68;
+    const bottomSafe = 92;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left =
+      edge === "left" ? marginX : Math.max(marginX, vw - width - marginX);
+    const maxY = Math.max(topSafe, vh - height - bottomSafe);
+    const clampedY = Math.min(Math.max(topSafe, y), maxY);
+    return { x: left, y: clampedY };
+  }
   useEffect(() => {
-    const onResize = () => {
-      setDockPos((prev) => {
-        if (!prev || !dockRef.current) return prev;
-        const rect = dockRef.current.getBoundingClientRect();
-        const maxX = Math.max(8, window.innerWidth - rect.width - 8);
-        const maxY = Math.max(54, window.innerHeight - rect.height - 8);
-        return {
-          x: Math.min(Math.max(8, prev.x), maxX),
-          y: Math.min(Math.max(54, prev.y), maxY),
-        };
+    const updateSnap = () => {
+      const node = dockRef.current;
+      const w = node?.offsetWidth || (window.innerWidth >= 768 ? 150 : 120);
+      const h = node?.offsetHeight || (window.innerWidth >= 768 ? 210 : 170);
+      setDockPos(getCornerCoords(pipCorner, w, h));
+      if (voiceRef.current) {
+        const vRect = voiceRef.current.getBoundingClientRect();
+        setVoicePos((prev) =>
+          getVoiceSnapCoords(
+            voiceEdge,
+            prev ? prev.y : 72,
+            vRect.width || 228,
+            vRect.height || 48,
+          ),
+        );
+      }
+    };
+    if (minimized) updateSnap();
+    window.addEventListener("resize", updateSnap);
+    return () => window.removeEventListener("resize", updateSnap);
+  }, [minimized, pipCorner, voiceEdge]);
+  function startVoiceDrag(event) {
+    if (!minimized || event.button > 0) return;
+    if (event.target.closest("button[data-pip-ctrl]")) return;
+    const node = voiceRef.current;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    voiceDidDragRef.current = false;
+    voiceDraggingRef.current = true;
+    voiceDragRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    const onMove = (moveEvent) => {
+      if (!voiceDragRef.current) return;
+      if (
+        Math.hypot(
+          moveEvent.clientX - voiceDragRef.current.startX,
+          moveEvent.clientY - voiceDragRef.current.startY,
+        ) > 6
+      ) {
+        voiceDidDragRef.current = true;
+      }
+      const maxX = Math.max(8, window.innerWidth - voiceDragRef.current.width - 8);
+      const maxY = Math.max(68, window.innerHeight - voiceDragRef.current.height - 92);
+      setVoicePos({
+        x: Math.min(Math.max(8, moveEvent.clientX - voiceDragRef.current.offsetX), maxX),
+        y: Math.min(Math.max(68, moveEvent.clientY - voiceDragRef.current.offsetY), maxY),
       });
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+    const onUp = () => {
+      const drag = voiceDragRef.current;
+      voiceDragRef.current = null;
+      voiceDraggingRef.current = false;
+      if (voiceRef.current && drag) {
+        const curRect = voiceRef.current.getBoundingClientRect();
+        const cx = curRect.left + curRect.width / 2;
+        const nextEdge = cx < window.innerWidth / 2 ? "left" : "right";
+        setVoiceEdge(nextEdge);
+        setVoicePos(
+          getVoiceSnapCoords(nextEdge, curRect.top, curRect.width, curRect.height),
+        );
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+  function snapPipToNearestCorner() {
+    const node = dockRef.current;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const isLeft = cx < window.innerWidth / 2;
+    const isTop = cy < window.innerHeight / 2;
+    const nextCorner = isTop
+      ? isLeft
+        ? "top-left"
+        : "top-right"
+      : isLeft
+        ? "bottom-left"
+        : "bottom-right";
+    setPipCorner(nextCorner);
+    setDockPos(getCornerCoords(nextCorner, rect.width, rect.height));
+  }
   function startDockDrag(event) {
     if (!minimized || event.button > 0) return;
     if (event.target.closest("button, a, input, select")) return;
     const node = dockRef.current;
     if (!node) return;
     const rect = node.getBoundingClientRect();
+    pipDidDragRef.current = false;
+    pipDraggingRef.current = true;
     dragRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
       offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top,
       width: rect.width,
@@ -991,15 +1152,25 @@ export function CallsProvider({ children }) {
     };
     const onMove = (moveEvent) => {
       if (!dragRef.current) return;
+      if (
+        Math.hypot(
+          moveEvent.clientX - dragRef.current.startX,
+          moveEvent.clientY - dragRef.current.startY,
+        ) > 6
+      ) {
+        pipDidDragRef.current = true;
+      }
       const maxX = Math.max(8, window.innerWidth - dragRef.current.width - 8);
-      const maxY = Math.max(54, window.innerHeight - dragRef.current.height - 8);
+      const maxY = Math.max(8, window.innerHeight - dragRef.current.height - 8);
       setDockPos({
         x: Math.min(Math.max(8, moveEvent.clientX - dragRef.current.offsetX), maxX),
-        y: Math.min(Math.max(54, moveEvent.clientY - dragRef.current.offsetY), maxY),
+        y: Math.min(Math.max(8, moveEvent.clientY - dragRef.current.offsetY), maxY),
       });
     };
     const onUp = () => {
       dragRef.current = null;
+      pipDraggingRef.current = false;
+      snapPipToNearestCorner();
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
@@ -1033,157 +1204,271 @@ export function CallsProvider({ children }) {
     call.status === "ringing" &&
     call.direction === "incoming";
 
+  const isVideoAnswered =
+    Boolean(call) &&
+    !call.otherDevice &&
+    call.type === "video" &&
+    call.status === "answered";
+  const attachRemoteVideo = (videoEl) => {
+    remoteVideo.current = videoEl;
+    if (videoEl && remoteStream && videoEl.srcObject !== remoteStream) {
+      videoEl.srcObject = remoteStream;
+    }
+    if (videoEl && remoteStream) {
+      videoEl.play?.().catch(() => {});
+    }
+  };
+  const showVoicePipPill = Boolean(call) && minimized && !isVideoAnswered;
+  const hasRemoteVideoTrack = (() => {
+    void remoteTrackTick;
+    return Boolean(
+      remoteStream
+        ?.getVideoTracks?.()
+        .some((track) => track.readyState === "live" && track.enabled),
+    );
+  })();
+
   return (
     <Context.Provider value={{ start }}>
-      {call && minimized && (
-        <motion.div
-          className={`call-island-pill ${call.status === "answered" ? "is-live" : ""}`}
-          role="region"
-          aria-label="Ongoing call"
-          initial={{ opacity: 0, y: -16, scale: 0.94 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ type: "spring", stiffness: 420, damping: 32 }}
-        >
-          <button
-            type="button"
-            className="call-island-info"
-            onClick={() => setMinimized(false)}
-            title="Return to call"
+      <AnimatePresence>
+        {showVoicePipPill && (
+          <motion.div
+            key="voice-pip-pill"
+            ref={voiceRef}
+            onPointerDown={startVoiceDrag}
+            onClick={() => {
+              if (!voiceDidDragRef.current) setMinimized(false);
+            }}
+            className={`call-island-pill ${call.status === "answered" ? "is-live" : ""}`}
+            role="region"
+            aria-label="Ongoing call"
+            initial={{ opacity: 0, scale: 0.85 }}
+            animate={{
+              opacity: 1,
+              scale: 1,
+              ...(voicePos ? { left: voicePos.x, top: voicePos.y } : {}),
+            }}
+            exit={{ opacity: 0, scale: 0.85 }}
+            transition={
+              voiceDraggingRef.current
+                ? { duration: 0 }
+                : { type: "spring", stiffness: 380, damping: 32 }
+            }
+            style={
+              voicePos ? { right: "auto", bottom: "auto", marginInline: 0 } : undefined
+            }
           >
-            <span className="call-island-dot" aria-hidden="true" />
-            <span className="call-island-icon" aria-hidden="true">
-              {call.type === "video" ? <Video size={14} /> : <Phone size={14} />}
-            </span>
-            <strong className="call-island-name">
-              {call.peer?.name || "Your contact"}
-            </strong>
-            <span className="call-island-status">{compactStatus}</span>
-          </button>
+            <div className="call-island-info" title="Return to call">
+              <span
+                className={`call-island-avatar-ring ${call.status === "answered" && connection === "connected" ? "is-connected" : ""}`}
+              >
+                <Avatar person={call.peer} size={34} />
+              </span>
+              <span className="call-island-copy">
+                <strong className="call-island-name">
+                  {call.peer?.name || "Your contact"}
+                </strong>
+                <span className="call-island-subrow">
+                  <span className="call-island-status">{compactStatus}</span>
+                  {call.status === "answered" && connection === "connected" && (
+                    <span className="call-mini-wave" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  )}
+                </span>
+              </span>
+            </div>
 
-          <div className="call-island-actions">
-            {call.otherDevice ? (
-              <>
+            <div className="call-island-actions">
+              {call.otherDevice ? (
                 <button
                   type="button"
-                  className="call-island-btn"
-                  onClick={() => setMinimized(false)}
-                  aria-label="Open call details"
-                >
-                  <Maximize2 size={14} />
-                </button>
-                <button
-                  type="button"
+                  data-pip-ctrl="true"
                   className="call-island-btn is-end"
-                  onClick={() => cleanup()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    cleanup();
+                  }}
                   aria-label="Dismiss notice"
                 >
                   <PhoneOff size={14} />
                 </button>
-              </>
-            ) : (
-              <>
-                {isIncomingRinging ? (
+              ) : (
+                <>
+                  {isIncomingRinging ? (
+                    <button
+                      type="button"
+                      data-pip-ctrl="true"
+                      className="call-island-btn is-accept"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        accept();
+                      }}
+                      aria-label="Accept call"
+                      disabled={working || !online}
+                    >
+                      {call.type === "video" ? (
+                        <Video size={14} />
+                      ) : (
+                        <Phone size={14} />
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-pip-ctrl="true"
+                      className={`call-island-btn ${muted ? "is-muted" : ""}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleMute();
+                      }}
+                      aria-label={muted ? "Unmute" : "Mute"}
+                    >
+                      {muted ? <MicOff size={14} /> : <Mic size={14} />}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="call-island-btn is-accept"
-                    onClick={accept}
-                    aria-label="Accept call"
-                    disabled={working || !online}
+                    data-pip-ctrl="true"
+                    className="call-island-btn is-end"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      end(isIncomingRinging);
+                    }}
+                    aria-label="End call"
+                    title="End"
                   >
-                    {call.type === "video" ? (
-                      <Video size={14} />
-                    ) : (
-                      <Phone size={14} />
-                    )}
+                    <PhoneOff size={14} />
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    className={`call-island-btn ${muted ? "is-muted" : ""}`}
-                    onClick={toggleMute}
-                    aria-label={muted ? "Unmute" : "Mute"}
-                  >
-                    {muted ? <MicOff size={14} /> : <Mic size={14} />}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="call-island-btn"
-                  onClick={() => setMinimized(false)}
-                  aria-label="Expand call"
-                  title="Expand"
-                >
-                  <Maximize2 size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="call-island-btn is-end"
-                  onClick={() => end(isIncomingRinging)}
-                  aria-label="End call"
-                  title="End"
-                >
-                  <PhoneOff size={14} />
-                </button>
-              </>
-            )}
-          </div>
-          {!call.otherDevice &&
-            !(call.type === "video" && call.status === "answered") && (
+                </>
+              )}
+            </div>
+            {!call.otherDevice && (
               <audio ref={remoteVideo} autoPlay muted={!speakerOn} />
             )}
-        </motion.div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
       {children}
-      {call && (!minimized || (!call.otherDevice && call.type === "video" && call.status === "answered")) && (
-        <div
+      <AnimatePresence>
+      {call && (!minimized || isVideoAnswered) && (
+        <motion.div
+          key={isVideoAnswered ? "video-call-shell" : "call-voice-shell"}
           ref={dockRef}
           onPointerDown={startDockDrag}
+          onClick={() => {
+            if (minimized && !pipDidDragRef.current) setMinimized(false);
+          }}
+          initial={minimized ? { opacity: 0, scale: 0.85 } : false}
+          animate={
+            minimized
+              ? {
+                  opacity: 1,
+                  scale: 1,
+                  ...(dockPos ? { left: dockPos.x, top: dockPos.y } : {}),
+                }
+              : { opacity: 1, scale: 1 }
+          }
+          exit={{ opacity: 0, scale: 0.85 }}
+          transition={
+            pipDraggingRef.current
+              ? { duration: 0 }
+              : { type: "spring", stiffness: 360, damping: 32 }
+          }
           style={
             minimized && dockPos
               ? {
-                  left: `${dockPos.x}px`,
-                  top: `${dockPos.y}px`,
                   right: "auto",
                   bottom: "auto",
                 }
               : undefined
           }
-          className={`call-screen ${minimized ? "call-dock" : !call.otherDevice && call.type === "video" && call.status === "answered" ? "call-video-full" : "call-voice-full"}`}
+          className={`call-screen ${minimized ? "call-pip-card" : isVideoAnswered ? "call-video-full" : "call-voice-full"}`}
           role={minimized ? "region" : "dialog"}
           aria-label={minimized ? "Minimized video call" : "Call"}
         >
-          {minimized || (!call.otherDevice && call.type === "video" && call.status === "answered") ? (
+          {minimized ? (
+            <>
+              <div className="pip-video-wrap">
+                {/* Keep <video> muted & always mounted so mobile autoplay never blocks the live face */}
+                <video
+                  ref={attachRemoteVideo}
+                  autoPlay
+                  playsInline
+                  muted
+                  style={{ opacity: hasRemoteVideoTrack ? 1 : 0 }}
+                />
+                <audio ref={pipAudioRef} autoPlay muted={!speakerOn} />
+                {!hasRemoteVideoTrack && (
+                  <div className="pip-avatar-fallback">
+                    <span className="pip-avatar-ring">
+                      <Avatar person={call.peer} size={56} />
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="pip-top-overlay">
+                <span className="pip-top-status">
+                  <i
+                    className={`pip-status-dot ${connection === "connected" ? "is-live" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>{compactStatus}</span>
+                </span>
+              </div>
+
+              <div
+                className="pip-bottom-pill"
+                onClick={(event) => event.stopPropagation()}
+                onPointerDown={(event) => event.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className={`pip-ctrl-btn ${muted ? "is-muted" : ""}`}
+                  aria-label={muted ? "Unmute" : "Mute"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggleMute();
+                  }}
+                >
+                  {muted ? <MicOff size={13} /> : <Mic size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="pip-ctrl-btn is-end"
+                  aria-label="End call"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    end();
+                  }}
+                >
+                  <PhoneOff size={13} />
+                </button>
+              </div>
+            </>
+          ) : isVideoAnswered ? (
             <>
               <div className="call-header">
                 <div className="call-heading">
-                  <strong>
-                    {minimized
-                      ? call.peer?.name || "Your contact"
-                      : `Kit · ${call.type} call`}
-                  </strong>
+                  <strong>{`Kit · ${call.type} call`}</strong>
                   <span role="status">{statusText}</span>
                 </div>
                 <button
                   className="call-minimize"
                   type="button"
-                  onClick={minimized ? () => setMinimized(false) : backToChats}
-                  aria-label={
-                    minimized
-                      ? "Open call"
-                      : "Minimize call and return to chats"
-                  }
-                  title={minimized ? "Open call" : "Back to chats"}
+                  onClick={backToChats}
+                  aria-label="Minimize call and return to chats"
+                  title="Back to chats"
                 >
-                  {minimized ? (
-                    <Maximize2 size={20} />
-                  ) : (
-                    <MessageCircle size={20} />
-                  )}
-                  <span>{minimized ? "Open call" : "Back to chats"}</span>
+                  <MessageCircle size={20} />
+                  <span>Back to chats</span>
                 </button>
               </div>
               <div className="video-frame">
-                <video ref={remoteVideo} autoPlay playsInline />
+                <video ref={attachRemoteVideo} autoPlay playsInline />
                 <video
                   ref={localVideo}
                   className="local-video"
@@ -1192,8 +1477,7 @@ export function CallsProvider({ children }) {
                   playsInline
                 />
               </div>
-              {!minimized && (
-                <div className="call-controls">
+              <div className="call-controls">
                   <button
                     className="call-button"
                     onClick={toggleMute}
@@ -1255,7 +1539,6 @@ export function CallsProvider({ children }) {
                     <PhoneOff />
                   </button>
                 </div>
-              )}
             </>
           ) : (
             /* Redesigned Full-Screen Voice / Ringing Call UI */
@@ -1585,8 +1868,9 @@ export function CallsProvider({ children }) {
               </div>
             </div>
           )}
-        </div>
+        </motion.div>
       )}
+      </AnimatePresence>
     </Context.Provider>
   );
 }

@@ -129,20 +129,33 @@ export function formatMediaDuration(sec) {
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
+export function isVoiceMedia(media) {
+  if (!media) return false;
+  return (
+    media.isVoiceNote === true ||
+    media.kind === "audio" ||
+    media.resourceType === "audio" ||
+    media.category === "voice" ||
+    Boolean(media.mime?.startsWith("audio/")) ||
+    Boolean(media.mimeType?.startsWith("audio/")) ||
+    /^(voice|audio)[-_]/i.test(media.filename || "")
+  );
+}
+
 export function formatMessagePreview(message) {
   if (!message) return { text: "", kind: "empty" };
   if (message.deletedAt) return { text: "Message deleted", kind: "deleted" };
   if (message.text) return { text: message.text, kind: "text" };
   const media = message.media;
   if (media) {
+    if (isVoiceMedia(media)) {
+      return { text: "Sent a voice note", kind: "voice" };
+    }
     if (media.mime?.startsWith("video/")) {
       return { text: "Sent a video", kind: "video" };
     }
     if (media.mime?.startsWith("image/")) {
       return { text: "Sent a photo", kind: "image" };
-    }
-    if (media.mime?.startsWith("audio/") || media.category === "voice") {
-      return { text: "Sent a voice note", kind: "voice" };
     }
     return { text: "Sent a document", kind: "file" };
   }
@@ -160,10 +173,9 @@ export function isPdfMedia(media) {
 
 export function isDocumentMedia(media) {
   if (!media) return false;
+  if (isVoiceMedia(media)) return false;
   if (media.mime?.startsWith("image/")) return false;
   if (media.mime?.startsWith("video/")) return false;
-  if (media.mime?.startsWith("audio/") || media.category === "voice")
-    return false;
   return true;
 }
 
@@ -189,6 +201,7 @@ export function formatFileSize(bytes) {
 }
 
 const MUTE_STORAGE_KEY = "kit_muted_until";
+const unmutingInFlight = new Set();
 
 export function readMuteMap() {
   try {
@@ -206,7 +219,7 @@ export function setConversationMuteUntil(convoId, value) {
   try {
     const map = readMuteMap();
     if (value === null || value === undefined) delete map[convoId];
-    else map[convoId] = value;
+    else map[convoId] = value === "always" ? "always" : Number(value);
     localStorage.setItem(MUTE_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota errors
@@ -223,10 +236,20 @@ export function isConversationMutedById(convoId, serverMuted = false) {
   if (!convoId) return Boolean(serverMuted);
   const stored = getConversationMuteUntil(convoId);
   if (stored === "always") return true;
-  if (typeof stored === "number") {
-    if (Date.now() < stored) return true;
-    setConversationMuteUntil(convoId, null);
-    return false;
+  if (stored !== null && stored !== undefined) {
+    const ts = Number(stored);
+    if (Number.isFinite(ts)) {
+      if (Date.now() < ts) return true;
+      // Expired: signal syncExpiredMutes asynchronously WITHOUT deleting before server PATCH completes
+      if (typeof window !== "undefined") {
+        setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent("kit:mute-expired", { detail: { id: convoId } }),
+          );
+        }, 0);
+      }
+      return false;
+    }
   }
   return Boolean(serverMuted);
 }
@@ -238,8 +261,9 @@ export function isConversationMuted(conv) {
 export function formatMuteTooltip(convoId, serverMuted = false) {
   if (!isConversationMutedById(convoId, serverMuted)) return "";
   const stored = getConversationMuteUntil(convoId);
-  if (typeof stored === "number" && Date.now() < stored) {
-    const time = new Date(stored).toLocaleTimeString([], {
+  const ts = stored !== "always" && stored !== null ? Number(stored) : NaN;
+  if (Number.isFinite(ts) && Date.now() < ts) {
+    const time = new Date(ts).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
     });
@@ -251,17 +275,46 @@ export function formatMuteTooltip(convoId, serverMuted = false) {
 export function findExpiredMuteIds(conversations = []) {
   const map = readMuteMap();
   const now = Date.now();
-  const expired = [];
+  const expired = new Set();
   for (const [convoId, value] of Object.entries(map)) {
-    if (typeof value === "number" && now >= value) {
-      expired.push(convoId);
-    }
+    if (value === "always") continue;
+    const ts = Number(value);
+    if (Number.isFinite(ts) && now >= ts) expired.add(convoId);
   }
   for (const conv of conversations) {
-    if (conv?.settings?.muted && typeof map[conv._id] === "number" && now >= map[conv._id]) {
-      if (!expired.includes(conv._id)) expired.push(conv._id);
-    }
+    if (!conv?._id) continue;
+    const value = map[conv._id];
+    if (value === "always" || value === undefined || value === null) continue;
+    const ts = Number(value);
+    if (Number.isFinite(ts) && now >= ts) expired.add(conv._id);
   }
+  return [...expired];
+}
+
+export async function syncExpiredMutes({
+  conversations = [],
+  patchSetting,
+  onUnmuted,
+} = {}) {
+  const expired = findExpiredMuteIds(conversations).filter(
+    (id) => !unmutingInFlight.has(id),
+  );
+  if (!expired.length) return [];
+
+  for (const convoId of expired) {
+    unmutingInFlight.add(convoId);
+    setConversationMuteUntil(convoId, null);
+  }
+
+  onUnmuted?.(expired);
+
+  if (typeof patchSetting === "function") {
+    await Promise.allSettled(
+      expired.map((convoId) => patchSetting(convoId)),
+    );
+  }
+
+  for (const convoId of expired) unmutingInFlight.delete(convoId);
   return expired;
 }
 

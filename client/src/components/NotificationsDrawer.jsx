@@ -10,12 +10,15 @@ import {
   Megaphone,
   MessageCircle,
   Phone,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
 import { useData } from "../hooks/useData";
 import {
+  clearLocalNotifications,
   markLocalNotificationsRead,
+  removeLocalNotification,
   request,
   showError,
   socket,
@@ -23,6 +26,60 @@ import {
   toast,
 } from "../store";
 import { dateText } from "./common";
+
+const CLEARED_AT_KEY = "kit_cleared_notifications_at";
+const DISMISSED_IDS_KEY = "kit_dismissed_notification_ids";
+
+export function readClearedNotificationsAt() {
+  try {
+    const raw = localStorage.getItem(CLEARED_AT_KEY);
+    const ts = raw ? Number(raw) : 0;
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function readDismissedNotificationIds() {
+  try {
+    const raw = localStorage.getItem(DISMISSED_IDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDismissedNotificationIds(ids) {
+  try {
+    localStorage.setItem(DISMISSED_IDS_KEY, JSON.stringify(ids.slice(-250)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function saveClearedNotificationsAt(ts) {
+  try {
+    localStorage.setItem(CLEARED_AT_KEY, String(ts));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function emitNotificationsChanged() {
+  window.dispatchEvent(new CustomEvent("kit:notifications-changed"));
+}
+
+export function isNotificationVisible(row, clearedAt, dismissedSet) {
+  if (!row?._id) return false;
+  if (dismissedSet.has(row._id)) return false;
+  if (clearedAt > 0 && row.createdAt) {
+    const createdMs = new Date(row.createdAt).getTime();
+    if (Number.isFinite(createdMs) && createdMs <= clearedAt) return false;
+  }
+  return true;
+}
 
 function iconForKind(kind) {
   if (kind === "reaction") return Heart;
@@ -65,10 +122,6 @@ function dayKey(value) {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
-/**
- * Collapses 2+ consecutive message notifications from the same sender/title
- * on the same calendar day into a single expandable group entry.
- */
 function groupConsecutiveMessages(rows) {
   const groups = [];
   for (const row of rows) {
@@ -103,62 +156,106 @@ function groupConsecutiveMessages(rows) {
   return groups;
 }
 
-function NotificationRow({ row, onOpen }) {
+function NotificationRow({ row, onOpen, onDismiss }) {
   const Icon = iconForKind(row.kind);
   return (
-    <button
-      type="button"
-      className={`notif-item ${!row.readAt ? "is-unread" : ""}`}
-      onClick={() => onOpen(row)}
+    <motion.div
+      layout
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, x: -24, height: 0, marginBottom: 0 }}
+      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+      className={`notif-item-wrap ${!row.readAt ? "is-unread" : ""}`}
     >
-      <span className={`notif-item-icon kind-${row.kind || "default"}`}>
-        <Icon size={16} />
-      </span>
-      <span className="notif-item-copy">
-        <strong>{row.title}</strong>
-        {row.body && <span className="notif-body">{row.body}</span>}
-        <small>{dateText(row.createdAt)}</small>
-      </span>
-      {!row.readAt && <span className="notif-dot" aria-label="Unread" />}
-    </button>
+      <button
+        type="button"
+        className={`notif-item ${!row.readAt ? "is-unread" : ""}`}
+        onClick={() => onOpen(row)}
+      >
+        <span className={`notif-item-icon kind-${row.kind || "default"}`}>
+          <Icon size={16} />
+        </span>
+        <span className="notif-item-copy">
+          <strong>{row.title}</strong>
+          {row.body && <span className="notif-body">{row.body}</span>}
+          <small>{dateText(row.createdAt)}</small>
+        </span>
+        <span className="notif-item-tail">
+          {!row.readAt && <span className="notif-dot" aria-label="Unread" />}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="notif-dismiss-btn"
+        aria-label="Dismiss notification"
+        title="Dismiss"
+        onClick={(event) => {
+          event.stopPropagation();
+          onDismiss([row]);
+        }}
+      >
+        <X size={14} />
+      </button>
+    </motion.div>
   );
 }
 
-function NotificationGroupCard({ group, onOpenItem }) {
+function NotificationGroupCard({ group, onOpenItem, onDismiss }) {
   const [expanded, setExpanded] = useState(false);
   const Icon = iconForKind(group.kind);
   const hasUnread = group.unreadCount > 0;
 
   return (
-    <div className={`notif-group-card ${hasUnread ? "is-unread" : ""}`}>
-      <button
-        type="button"
-        className="notif-group-head"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-      >
-        <span className={`notif-item-icon kind-${group.kind || "default"}`}>
-          <Icon size={16} />
-        </span>
-        <span className="notif-item-copy">
-          <span className="notif-group-title-row">
-            <strong>
-              {group.sender} · {group.items.length} messages
-            </strong>
-            <span className="notif-count-pill">{group.items.length}</span>
-          </span>
-          <small>{dateText(group.latestAt)}</small>
-        </span>
-        {hasUnread && <span className="notif-dot" aria-label="Unread" />}
-        <motion.span
-          className="notif-chevron"
-          initial={false}
-          animate={{ rotate: expanded ? 180 : 0 }}
-          transition={{ duration: 0.2 }}
+    <motion.div
+      layout
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, x: -24, height: 0 }}
+      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+      className={`notif-group-card ${hasUnread ? "is-unread" : ""}`}
+    >
+      <div className="notif-group-head-wrap">
+        <button
+          type="button"
+          className="notif-group-head"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
         >
-          <ChevronDown size={16} />
-        </motion.span>
-      </button>
+          <span className={`notif-item-icon kind-${group.kind || "default"}`}>
+            <Icon size={16} />
+          </span>
+          <span className="notif-item-copy">
+            <span className="notif-group-title-row">
+              <strong>
+                {group.sender} · {group.items.length} messages
+              </strong>
+              <span className="notif-count-pill">{group.items.length}</span>
+            </span>
+            <small>{dateText(group.latestAt)}</small>
+          </span>
+          {hasUnread && <span className="notif-dot" aria-label="Unread" />}
+          <motion.span
+            className="notif-chevron"
+            initial={false}
+            animate={{ rotate: expanded ? 180 : 0 }}
+            transition={{ duration: 0.2 }}
+          >
+            <ChevronDown size={16} />
+          </motion.span>
+        </button>
+        <button
+          type="button"
+          className="notif-dismiss-btn is-group"
+          aria-label="Dismiss grouped notifications"
+          title="Dismiss"
+          onClick={(event) => {
+            event.stopPropagation();
+            onDismiss(group.items);
+          }}
+        >
+          <X size={14} />
+        </button>
+      </div>
 
       <AnimatePresence initial={false}>
         {expanded && (
@@ -171,30 +268,42 @@ function NotificationGroupCard({ group, onOpenItem }) {
           >
             <div className="notif-group-items">
               {group.items.map((item) => (
-                <button
-                  key={item._id}
-                  type="button"
-                  className={`notif-sub-item ${!item.readAt ? "is-unread" : ""}`}
-                  onClick={() => onOpenItem(item)}
-                >
-                  <span className="notif-sub-copy">
-                    {item.body ? (
-                      <span className="notif-body">{item.body}</span>
-                    ) : (
-                      <span>{item.title}</span>
+                <div className="notif-sub-item-wrap" key={item._id}>
+                  <button
+                    type="button"
+                    className={`notif-sub-item ${!item.readAt ? "is-unread" : ""}`}
+                    onClick={() => onOpenItem(item)}
+                  >
+                    <span className="notif-sub-copy">
+                      {item.body ? (
+                        <span className="notif-body">{item.body}</span>
+                      ) : (
+                        <span>{item.title}</span>
+                      )}
+                      <small>{dateText(item.createdAt)}</small>
+                    </span>
+                    {!item.readAt && (
+                      <span className="notif-dot small" aria-label="Unread" />
                     )}
-                    <small>{dateText(item.createdAt)}</small>
-                  </span>
-                  {!item.readAt && (
-                    <span className="notif-dot small" aria-label="Unread" />
-                  )}
-                </button>
+                  </button>
+                  <button
+                    type="button"
+                    className="notif-sub-dismiss"
+                    aria-label="Dismiss notification"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onDismiss([item]);
+                    }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
               ))}
             </div>
           </motion.div>
         )}
       </AnimatePresence>
-    </div>
+    </motion.div>
   );
 }
 
@@ -208,13 +317,19 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
   );
   const navigate = useNavigate();
   const [earlierOpen, setEarlierOpen] = useState(false);
+  const [clearedAt, setClearedAt] = useState(readClearedNotificationsAt);
+  const [dismissedIds, setDismissedIds] = useState(readDismissedNotificationIds);
+
+  const dismissedSet = useMemo(() => new Set(dismissedIds), [dismissedIds]);
 
   const combined = useMemo(() => {
-    const merged = [...localNotifications, ...data];
+    const merged = [...localNotifications, ...data].filter((row) =>
+      isNotificationVisible(row, clearedAt, dismissedSet),
+    );
     return merged.sort(
       (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
     );
-  }, [localNotifications, data]);
+  }, [localNotifications, data, clearedAt, dismissedSet]);
 
   const unreadCount = combined.filter((row) => !row.readAt).length;
 
@@ -248,10 +363,39 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
           readAt: row.readAt || new Date().toISOString(),
         })),
       );
+      emitNotificationsChanged();
       store.dispatch(toast("All notifications marked as read"));
     } catch (err) {
       showError(err);
     }
+  }
+
+  function clearAll() {
+    const now = Date.now();
+    saveClearedNotificationsAt(now);
+    setClearedAt(now);
+    setDismissedIds([]);
+    saveDismissedNotificationIds([]);
+    store.dispatch(clearLocalNotifications());
+    emitNotificationsChanged();
+    request("post", "/users/notifications/read").catch(() => {});
+    store.dispatch(toast("All notifications cleared"));
+  }
+
+  function dismissRows(rows) {
+    const nextIds = new Set(dismissedIds);
+    for (const row of rows) {
+      if (!row?._id) continue;
+      if (row.isLocal) {
+        store.dispatch(removeLocalNotification(row._id));
+      } else {
+        nextIds.add(row._id);
+      }
+    }
+    const arr = [...nextIds];
+    setDismissedIds(arr);
+    saveDismissedNotificationIds(arr);
+    emitNotificationsChanged();
   }
 
   function handleOpen(row) {
@@ -262,22 +406,33 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
       } else {
         request("post", "/users/notifications/read").catch(() => {});
       }
+      emitNotificationsChanged();
     }
     onNavigate?.();
     navigate(target);
   }
 
   function renderEntries(entries) {
-    return entries.map((entry) =>
-      entry.type === "group" ? (
-        <NotificationGroupCard
-          key={entry.id}
-          group={entry}
-          onOpenItem={handleOpen}
-        />
-      ) : (
-        <NotificationRow key={entry.id} row={entry.item} onOpen={handleOpen} />
-      ),
+    return (
+      <AnimatePresence initial={false}>
+        {entries.map((entry) =>
+          entry.type === "group" ? (
+            <NotificationGroupCard
+              key={entry.id}
+              group={entry}
+              onOpenItem={handleOpen}
+              onDismiss={dismissRows}
+            />
+          ) : (
+            <NotificationRow
+              key={entry.id}
+              row={entry.item}
+              onOpen={handleOpen}
+              onDismiss={dismissRows}
+            />
+          ),
+        )}
+      </AnimatePresence>
     );
   }
 
@@ -285,20 +440,34 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
     <div className={`notif-panel ${darkDrawer ? "is-dark-drawer" : ""}`}>
       {/* Single crisp sticky header */}
       <header className={darkDrawer ? "notif-sticky-bar" : "notif-panel-head"}>
-        <div>
+        <div className="notif-head-title">
           {darkDrawer ? <h2>Notifications</h2> : <h3>Recent activity</h3>}
           <small className={darkDrawer ? "notif-sub" : "muted"}>
-            {unreadCount ? `${unreadCount} unread` : "You’re all caught up"}
+            {unreadCount ? `${unreadCount} unread` : "All caught up"}
           </small>
         </div>
         <div className="notif-head-actions">
           {unreadCount > 0 && (
             <button
               type="button"
-              className="cream-pill-btn btn-sm-pill"
+              className="cream-pill-btn btn-sm-pill notif-action-pill"
               onClick={markAllRead}
+              title="Mark all read"
             >
-              <CheckCheck size={14} /> Mark all read
+              <CheckCheck size={14} />
+              <span>Mark read</span>
+            </button>
+          )}
+          {combined.length > 0 && (
+            <button
+              type="button"
+              className="notif-clear-pill"
+              onClick={clearAll}
+              title="Clear all notifications"
+              aria-label="Clear all notifications"
+            >
+              <Trash2 size={13} />
+              <span>Clear</span>
             </button>
           )}
           {darkDrawer && onClose && (
@@ -336,12 +505,12 @@ export function NotificationsList({ onNavigate, onClose, darkDrawer = false }) {
           </div>
         ) : !combined.length ? (
           <div className="notif-empty">
-            <span className="notif-empty-icon">
-              <Bell size={22} />
+            <span className="notif-empty-icon is-circle">
+              <Bell size={24} />
             </span>
-            <strong>No notifications yet</strong>
+            <strong>All caught up</strong>
             <p className={darkDrawer ? "notif-sub" : "muted"}>
-              Messages, requests, and updates appear here.
+              No new notifications right now.
             </p>
           </div>
         ) : (
@@ -431,7 +600,7 @@ export function NotificationsDrawer({ open, onClose }) {
     <AnimatePresence>
       {open && (
         <motion.div
-          className="drawer-backdrop"
+          className="drawer-backdrop notif-drawer-backdrop"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}

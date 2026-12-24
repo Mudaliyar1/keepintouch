@@ -116,6 +116,15 @@ const slice = createSlice({
         row.readAt ? row : { ...row, readAt: now },
       );
     },
+    clearLocalNotifications(state) {
+      state.localNotifications = [];
+    },
+    removeLocalNotification(state, action) {
+      const targetId = action.payload;
+      state.localNotifications = state.localNotifications.filter(
+        (row) => row._id !== targetId,
+      );
+    },
   },
 });
 
@@ -128,6 +137,8 @@ export const {
   settings,
   addLocalNotification,
   markLocalNotificationsRead,
+  clearLocalNotifications,
+  removeLocalNotification,
 } = slice.actions;
 export const store = configureStore({ reducer: slice.reducer });
 const API_ORIGIN = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");

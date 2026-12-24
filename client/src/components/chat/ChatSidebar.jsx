@@ -23,17 +23,18 @@ import {
   MessageCircle,
   MessageSquarePlus,
   Mic,
+  Moon,
   MoreVertical,
   Pin,
   PinOff,
   Plus,
   Search,
   Settings,
+  Sun,
+  Sunset,
   Trash2,
   Users,
   Video,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import { Avatar, Empty } from "../common";
 import { MessageReceipt } from "./MessageBubble";
@@ -54,6 +55,19 @@ const MUTE_OPTIONS = [
   { key: "6h", label: "6 hours", durationMs: 6 * 60 * 60 * 1000 },
   { key: "always", label: "Always", durationMs: null },
 ];
+
+function getTimeGreeting(hour) {
+  if (hour >= 5 && hour < 12) {
+    return { text: "Good morning", Icon: Sun, tone: "is-cream" };
+  }
+  if (hour >= 12 && hour < 17) {
+    return { text: "Good afternoon", Icon: Sun, tone: "is-cream" };
+  }
+  if (hour >= 17 && hour < 21) {
+    return { text: "Good evening", Icon: Sunset, tone: "is-lav" };
+  }
+  return { text: "Good night", Icon: Moon, tone: "is-lav" };
+}
 
 const SHEET_SPRING = {
   type: "spring",
@@ -114,18 +128,37 @@ export function ChatSidebar({
   const [menuOpen, setMenuOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
   const [selMenuOpen, setSelMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState({ top: 0, right: 16 });
+  const [selMenuPos, setSelMenuPos] = useState({ top: 0, right: 16 });
   const [muteModalTargets, setMuteModalTargets] = useState(null);
   const [muteChoice, setMuteChoice] = useState("1h");
+  const [hourTick, setHourTick] = useState(() => new Date().getHours());
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      const next = new Date().getHours();
+      setHourTick((prev) => (prev === next ? prev : next));
+    }, 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const greeting = getTimeGreeting(hourTick);
+  const GreetingIcon = greeting.Icon;
   const scrollRef = useRef(null);
   const dragStartY = useRef(null);
   const dragStartX = useRef(null);
   const draggingRef = useRef(false);
   const fabWrapRef = useRef(null);
   const menuWrapRef = useRef(null);
+  const menuBtnRef = useRef(null);
+  const menuPortalRef = useRef(null);
   const selMenuRef = useRef(null);
+  const selMenuBtnRef = useRef(null);
+  const selMenuPortalRef = useRef(null);
   const holdTimerRef = useRef(null);
   const holdPointRef = useRef(null);
-  const justLongPressedRef = useRef(false);
+  const holdStartedAtRef = useRef(0);
+  const didLongPressRef = useRef(false);
   const sheetY = useMotionValue(0);
 
   const selectionMode = selectedIds.length > 0;
@@ -149,6 +182,29 @@ export function ChatSidebar({
     clearTimeout(holdTimerRef.current);
     holdTimerRef.current = null;
     holdPointRef.current = null;
+  }
+
+  function startHold(convoId, clientX, clientY) {
+    const now = Date.now();
+    // Deduplicate when both touchstart and pointerdown fire for the same press
+    if (holdTimerRef.current && now - holdStartedAtRef.current < 80) return;
+    clearHold();
+    didLongPressRef.current = false;
+    holdStartedAtRef.current = now;
+    holdPointRef.current = { x: clientX, y: clientY };
+    holdTimerRef.current = setTimeout(() => {
+      didLongPressRef.current = true;
+      navigator.vibrate?.(15);
+      toggleSelect(convoId);
+      clearHold();
+    }, 420);
+  }
+
+  function moveHold(clientX, clientY) {
+    const pt = holdPointRef.current;
+    if (pt && Math.hypot(clientX - pt.x, clientY - pt.y) > 10) {
+      clearHold();
+    }
   }
 
   function exitSelection() {
@@ -199,10 +255,20 @@ export function ChatSidebar({
   useEffect(() => {
     if (!selMenuOpen) return;
     const onDocDown = (event) => {
-      if (!selMenuRef.current?.contains(event.target)) setSelMenuOpen(false);
+      if (
+        !selMenuRef.current?.contains(event.target) &&
+        !selMenuPortalRef.current?.contains(event.target)
+      ) {
+        setSelMenuOpen(false);
+      }
     };
+    const onClose = () => setSelMenuOpen(false);
     document.addEventListener("pointerdown", onDocDown);
-    return () => document.removeEventListener("pointerdown", onDocDown);
+    window.addEventListener("resize", onClose);
+    return () => {
+      document.removeEventListener("pointerdown", onDocDown);
+      window.removeEventListener("resize", onClose);
+    };
   }, [selMenuOpen]);
 
   const acceptedConnections = (connections || []).filter(
@@ -216,16 +282,24 @@ export function ChatSidebar({
   useEffect(() => {
     if (!menuOpen) return;
     const onDocDown = (event) => {
-      if (!menuWrapRef.current?.contains(event.target)) setMenuOpen(false);
+      if (
+        !menuWrapRef.current?.contains(event.target) &&
+        !menuPortalRef.current?.contains(event.target)
+      ) {
+        setMenuOpen(false);
+      }
     };
     const onKey = (event) => {
       if (event.key === "Escape") setMenuOpen(false);
     };
+    const onResize = () => setMenuOpen(false);
     document.addEventListener("pointerdown", onDocDown);
     document.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("pointerdown", onDocDown);
       document.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onResize);
     };
   }, [menuOpen]);
 
@@ -366,7 +440,7 @@ export function ChatSidebar({
                     }
                   }}
                 >
-                  {allMuted ? <Volume2 size={17} /> : <VolumeX size={17} />}
+                  {allMuted ? <Bell size={17} /> : <BellOff size={17} />}
                 </button>
                 <button
                   type="button"
@@ -408,67 +482,86 @@ export function ChatSidebar({
 
                 <div className="sidebar-menu-wrap" ref={selMenuRef}>
                   <button
+                    ref={selMenuBtnRef}
                     type="button"
                     className={`dark-circle-btn sel-icon-btn ${selMenuOpen ? "is-active" : ""}`}
                     aria-label="More selection actions"
                     aria-expanded={selMenuOpen}
                     aria-haspopup="menu"
-                    onClick={() => setSelMenuOpen((open) => !open)}
+                    onClick={() => {
+                      const rect =
+                        selMenuBtnRef.current?.getBoundingClientRect();
+                      if (rect) {
+                        setSelMenuPos({
+                          top: rect.bottom + 8,
+                          right: Math.max(12, window.innerWidth - rect.right),
+                        });
+                      }
+                      setSelMenuOpen((open) => !open);
+                    }}
                   >
                     <MoreVertical size={17} />
                   </button>
-                  <AnimatePresence>
-                    {selMenuOpen && (
-                      <motion.div
-                        className="sidebar-dropdown"
-                        role="menu"
-                        aria-label="Bulk chat actions"
-                        initial={{ opacity: 0, scale: 0.94, y: -6 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, scale: 0.94, y: -6 }}
-                        transition={{
-                          type: "spring",
-                          stiffness: 460,
-                          damping: 32,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={async () => {
-                            setSelMenuOpen(false);
-                            await onBulkSetting?.(selectedIds, {
-                              unread: !allUnread,
-                            });
-                            exitSelection();
+                  {createPortal(
+                    <AnimatePresence>
+                      {selMenuOpen && (
+                        <motion.div
+                          ref={selMenuPortalRef}
+                          className="sidebar-dropdown sidebar-dropdown-portal"
+                          role="menu"
+                          aria-label="Bulk chat actions"
+                          style={{
+                            top: selMenuPos.top,
+                            right: selMenuPos.right,
+                          }}
+                          initial={{ opacity: 0, scale: 0.94, y: -6 }}
+                          animate={{ opacity: 1, scale: 1, y: 0 }}
+                          exit={{ opacity: 0, scale: 0.94, y: -6 }}
+                          transition={{
+                            type: "spring",
+                            stiffness: 460,
+                            damping: 32,
                           }}
                         >
-                          {allUnread ? (
-                            <>
-                              <MailOpen size={16} />
-                              <span>Mark as read</span>
-                            </>
-                          ) : (
-                            <>
-                              <MailCheck size={16} />
-                              <span>Mark as unread</span>
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setSelMenuOpen(false);
-                            setSelectedIds(filtered.map((row) => row._id));
-                          }}
-                        >
-                          <CheckCheck size={16} />
-                          <span>Select all</span>
-                        </button>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={async () => {
+                              setSelMenuOpen(false);
+                              await onBulkSetting?.(selectedIds, {
+                                unread: !allUnread,
+                              });
+                              exitSelection();
+                            }}
+                          >
+                            {allUnread ? (
+                              <>
+                                <MailOpen size={16} />
+                                <span>Mark as read</span>
+                              </>
+                            ) : (
+                              <>
+                                <MailCheck size={16} />
+                                <span>Mark as unread</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setSelMenuOpen(false);
+                              setSelectedIds(filtered.map((row) => row._id));
+                            }}
+                          >
+                            <CheckCheck size={16} />
+                            <span>Select all</span>
+                          </button>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>,
+                    document.body,
+                  )}
                 </div>
               </div>
             </motion.header>
@@ -482,82 +575,112 @@ export function ChatSidebar({
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
             >
               <div className="sidebar-greeting">
+                <h1 className="sidebar-brand-title">
+                  <span className="kit-brand-mark">
+                    {groupsOnly ? "Groups" : "Kit"}
+                    <span className="kit-brand-dot" aria-hidden="true" />
+                  </span>
+                </h1>
                 <span className="greeting-eyebrow">
-                  Welcome {firstNameOf(user)}
+                  <GreetingIcon
+                    size={13}
+                    className={`greeting-icon ${greeting.tone}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {greeting.text}, {firstNameOf(user)}
+                  </span>
                 </span>
-                <h1>{groupsOnly ? "Groups" : "Kit"}</h1>
               </div>
               <div className="sidebar-menu-wrap" ref={menuWrapRef}>
                 <button
+                  ref={menuBtnRef}
                   type="button"
                   className={`dark-circle-btn notif-trigger ${menuOpen ? "is-active" : ""}`}
                   aria-label="More options"
                   aria-expanded={menuOpen}
                   aria-haspopup="menu"
-                  onClick={() => setMenuOpen((open) => !open)}
+                  onClick={() => {
+                    const rect = menuBtnRef.current?.getBoundingClientRect();
+                    if (rect) {
+                      setMenuPos({
+                        top: rect.bottom + 10,
+                        right: Math.max(12, window.innerWidth - rect.right),
+                      });
+                    }
+                    setMenuOpen((open) => !open);
+                  }}
                 >
                   <MoreVertical size={18} />
                   {unreadNotifications > 0 && !menuOpen && (
                     <span className="notif-trigger-dot" />
                   )}
                 </button>
-                <AnimatePresence>
-                  {menuOpen && (
-                    <motion.div
-                      className="sidebar-dropdown"
-                      role="menu"
-                      aria-label="Chat options"
-                      initial={{ opacity: 0, scale: 0.94, y: -6 }}
-                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                      exit={{ opacity: 0, scale: 0.94, y: -6 }}
-                      transition={{
-                        type: "spring",
-                        stiffness: 460,
-                        damping: 32,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onNewGroup();
+                {createPortal(
+                  <AnimatePresence>
+                    {menuOpen && (
+                      <motion.div
+                        ref={menuPortalRef}
+                        className="sidebar-dropdown sidebar-dropdown-portal"
+                        role="menu"
+                        aria-label="Chat options"
+                        style={{
+                          top: menuPos.top,
+                          right: menuPos.right,
+                        }}
+                        initial={{ opacity: 0, scale: 0.94, y: -6 }}
+                        animate={{ opacity: 1, scale: 1, y: 0 }}
+                        exit={{ opacity: 0, scale: 0.94, y: -6 }}
+                        transition={{
+                          type: "spring",
+                          stiffness: 460,
+                          damping: 32,
                         }}
                       >
-                        <Users size={16} />
-                        <span>New group</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenNotifications();
-                        }}
-                      >
-                        <Bell size={16} />
-                        <span>Notifications</span>
-                        {unreadNotifications > 0 && (
-                          <span
-                            className="dropdown-lav-dot"
-                            aria-label={`${unreadNotifications} unread`}
-                          />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          navigate("/app/settings");
-                        }}
-                      >
-                        <Settings size={16} />
-                        <span>Settings</span>
-                      </button>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onNewGroup();
+                          }}
+                        >
+                          <Users size={16} />
+                          <span>New group</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onOpenNotifications();
+                          }}
+                        >
+                          <Bell size={16} />
+                          <span>Notifications</span>
+                          {unreadNotifications > 0 && (
+                            <span
+                              className="dropdown-lav-dot"
+                              aria-label={`${unreadNotifications} unread`}
+                            />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            navigate("/app/settings");
+                          }}
+                        >
+                          <Settings size={16} />
+                          <span>Settings</span>
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>,
+                  document.body,
+                )}
               </div>
             </motion.header>
           )}
@@ -813,31 +936,29 @@ export function ChatSidebar({
                 >
                   <Link
                     to={`/app/chats/${row._id}`}
-                    className={`conversation-item ${activeId === row._id && !selectionMode ? "active" : ""} ${isSelected ? "is-selected" : ""}`}
+                    draggable={false}
+                    className={`conversation-item chat-row ${activeId === row._id && !selectionMode ? "active" : ""} ${isSelected ? "is-selected" : ""}`}
                     aria-selected={selectionMode ? isSelected : undefined}
+                    onTouchStart={(event) => {
+                      const touch = event.touches[0];
+                      if (!touch) return;
+                      startHold(row._id, touch.clientX, touch.clientY);
+                    }}
+                    onTouchMove={(event) => {
+                      const touch = event.touches[0];
+                      if (!touch) return;
+                      moveHold(touch.clientX, touch.clientY);
+                    }}
+                    onTouchEnd={clearHold}
+                    onTouchCancel={clearHold}
                     onPointerDown={(event) => {
+                      if (event.pointerType === "touch") return;
                       if (event.button > 0) return;
-                      clearHold();
-                      holdPointRef.current = {
-                        x: event.clientX,
-                        y: event.clientY,
-                      };
-                      holdTimerRef.current = setTimeout(() => {
-                        justLongPressedRef.current = true;
-                        navigator.vibrate?.(12);
-                        toggleSelect(row._id);
-                        clearHold();
-                      }, 450);
+                      startHold(row._id, event.clientX, event.clientY);
                     }}
                     onPointerMove={(event) => {
-                      const pt = holdPointRef.current;
-                      if (
-                        pt &&
-                        Math.hypot(event.clientX - pt.x, event.clientY - pt.y) >
-                          8
-                      ) {
-                        clearHold();
-                      }
+                      if (event.pointerType === "touch") return;
+                      moveHold(event.clientX, event.clientY);
                     }}
                     onPointerUp={clearHold}
                     onPointerCancel={clearHold}
@@ -845,16 +966,18 @@ export function ChatSidebar({
                     onContextMenu={(event) => {
                       event.preventDefault();
                       clearHold();
-                      toggleSelect(row._id);
+                      if (!didLongPressRef.current) toggleSelect(row._id);
                     }}
                     onClick={(event) => {
-                      if (justLongPressedRef.current) {
+                      if (didLongPressRef.current) {
                         event.preventDefault();
-                        justLongPressedRef.current = false;
+                        event.stopPropagation();
+                        didLongPressRef.current = false;
                         return;
                       }
                       if (selectionMode) {
                         event.preventDefault();
+                        event.stopPropagation();
                         toggleSelect(row._id);
                       }
                     }}

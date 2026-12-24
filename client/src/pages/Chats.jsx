@@ -18,7 +18,12 @@ import {
   X,
 } from "lucide-react";
 import { Avatar, Busy, Empty } from "../components/common";
-import { NotificationsDrawer } from "../components/NotificationsDrawer";
+import {
+  NotificationsDrawer,
+  isNotificationVisible,
+  readClearedNotificationsAt,
+  readDismissedNotificationIds,
+} from "../components/NotificationsDrawer";
 import { useCalls } from "../components/Calls";
 import { useData, action } from "../hooks/useData";
 import {
@@ -41,7 +46,6 @@ import { ImageLightbox } from "../components/chat/ImageLightbox";
 import { VideoLightbox } from "../components/chat/VideoLightbox";
 import { DocumentLightbox } from "../components/chat/DocumentLightbox";
 import {
-  findExpiredMuteIds,
   formatMessagePreview,
   isConversationMuted,
   mergeMessage,
@@ -49,6 +53,7 @@ import {
   nameOf,
   newClientId,
   setConversationMuteUntil,
+  syncExpiredMutes,
 } from "../components/chat/chatUtils";
 
 export function Chats({ groupsOnly = false }) {
@@ -132,35 +137,69 @@ export function Chats({ groupsOnly = false }) {
     attachments: [],
     links: [],
   });
+  const [notifSyncTick, setNotifSyncTick] = useState(0);
+  useEffect(() => {
+    const onSync = () => setNotifSyncTick((tick) => tick + 1);
+    window.addEventListener("kit:notifications-changed", onSync);
+    return () =>
+      window.removeEventListener("kit:notifications-changed", onSync);
+  }, []);
   const localNotifications = useSelector(
     (state) => state.localNotifications || [],
   );
-  const unreadNotifications =
-    notifications.data.filter((row) => !row.readAt).length +
-    localNotifications.filter((row) => !row.readAt).length;
+  const unreadNotifications = (() => {
+    void notifSyncTick;
+    const clearedAt = readClearedNotificationsAt();
+    const dismissedSet = new Set(readDismissedNotificationIds());
+    const serverUnread = notifications.data.filter(
+      (row) => !row.readAt && isNotificationVisible(row, clearedAt, dismissedSet),
+    ).length;
+    const localUnread = localNotifications.filter(
+      (row) => !row.readAt && isNotificationVisible(row, clearedAt, dismissedSet),
+    ).length;
+    return serverUnread + localUnread;
+  })();
 
   listingsRef.current = listings.data;
   connectionsRef.current = connections.data;
   groupMembersRef.current = groupMembers.data;
 
-  // Auto-expire timed conversation mutes stored locally
+  // Auto-expire timed conversation mutes on mount, every 30s, on tab refocus, and on expiry events
   useEffect(() => {
-    const checkExpired = async () => {
-      const expired = findExpiredMuteIds(listingsRef.current);
-      if (!expired.length) return;
-      for (const convoId of expired) setConversationMuteUntil(convoId, null);
-      try {
-        await Promise.all(
-          expired.map((convoId) =>
-            request("patch", `/chat/${convoId}/settings`, { muted: false }),
-          ),
-        );
-        listings.reload();
-      } catch {}
+    const runSync = () => {
+      syncExpiredMutes({
+        conversations: listingsRef.current,
+        onUnmuted: (expiredIds) => {
+          const set = new Set(expiredIds);
+          listings.setData((rows) =>
+            rows.map((row) =>
+              set.has(row._id)
+                ? { ...row, settings: { ...row.settings, muted: false } }
+                : row,
+            ),
+          );
+        },
+        patchSetting: (convoId) =>
+          request("patch", `/chat/${convoId}/settings`, {
+            muted: false,
+            mutedUntil: null,
+          }),
+      });
     };
-    checkExpired();
-    const timer = setInterval(checkExpired, 60_000);
-    return () => clearInterval(timer);
+    const onVisibility = () => {
+      if (!document.hidden) runSync();
+    };
+    const onMuteExpired = () => runSync();
+
+    runSync();
+    const timer = setInterval(runSync, 30_000);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("kit:mute-expired", onMuteExpired);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("kit:mute-expired", onMuteExpired);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listings.data.length]);
 
@@ -798,7 +837,109 @@ export function Chats({ groupsOnly = false }) {
     }
   }
 
-  async function upload(value, category = "attachment") {
+  async function upload(value, category = "attachment", meta = null) {
+    // Voice notes reset the composer immediately and show an optimistic audio bubble while uploading
+    if (category === "voice") {
+      const clientId = newClientId();
+      const localUrl = URL.createObjectURL(value);
+      const replyId = reply?._id;
+      const nowIso = new Date().toISOString();
+      const audioMime = value.type?.startsWith("audio/")
+        ? value.type
+        : meta?.mimeType || "audio/webm";
+      const optimistic = {
+        _id: clientId,
+        clientId,
+        conversation: id,
+        sender: { _id: user._id, name: user.name, avatar: user.avatar },
+        text: "",
+        media: {
+          _id: `local-${clientId}`,
+          localUrl,
+          filename: value.name || `voice-note-${Date.now()}.webm`,
+          mime: audioMime,
+          mimeType: audioMime,
+          kind: "audio",
+          resourceType: "audio",
+          category: "voice",
+          isVoiceNote: true,
+          duration: meta?.duration || 0,
+        },
+        replyTo: replyId || null,
+        reactions: [],
+        receipts: [],
+        createdAt: nowIso,
+        state: "sending",
+      };
+
+      setReply(null);
+      stickToBottomRef.current = true;
+      updateMessages((old) => [...old, optimistic]);
+      requestScroll("smooth");
+
+      try {
+        const form = new FormData();
+        form.append("conversation", id);
+        form.append("category", "voice");
+        form.append("file", value);
+        const result = await request("post", "/media", form);
+        const mediaPayload = {
+          ...result,
+          category: "voice",
+          kind: "audio",
+          resourceType: "audio",
+          isVoiceNote: true,
+          mime: result.mime?.startsWith("audio/") ? result.mime : audioMime,
+          mimeType: audioMime,
+        };
+        const saved = await emit("message:send", {
+          conversation: id,
+          clientId,
+          text: "",
+          media: result._id || result,
+          ...(replyId && { replyTo: replyId }),
+        }).catch(async () => {
+          return request("post", `/chat/${id}/messages`, {
+            clientId,
+            text: "",
+            media: result._id || result,
+            ...(replyId && { replyTo: replyId }),
+          });
+        });
+
+        updateMessages((old) =>
+          old.map((row) =>
+            row.clientId === clientId
+              ? mergeMessage(row, {
+                  ...(saved && typeof saved === "object" ? saved : {}),
+                  media: {
+                    ...mediaPayload,
+                    ...(saved?.media && typeof saved.media === "object"
+                      ? saved.media
+                      : {}),
+                    localUrl,
+                    isVoiceNote: true,
+                    kind: "audio",
+                    category: "voice",
+                  },
+                  state: undefined,
+                })
+              : row,
+          ),
+        );
+        listings.reload();
+        setTimeout(() => URL.revokeObjectURL(localUrl), 60_000);
+      } catch (err) {
+        updateMessages((old) =>
+          old.map((row) =>
+            row.clientId === clientId ? { ...row, state: "failed" } : row,
+          ),
+        );
+        showError(err);
+      }
+      return;
+    }
+
     setUploading(true);
     setProgress(0);
     abortRef.current = new AbortController();
@@ -1135,7 +1276,13 @@ export function Chats({ groupsOnly = false }) {
             }
             await Promise.all(
               ids.map((convoId) =>
-                request("patch", `/chat/${convoId}/settings`, { muted }),
+                request("patch", `/chat/${convoId}/settings`, {
+                  muted,
+                  mutedUntil:
+                    muted && typeof until === "number"
+                      ? new Date(until).toISOString()
+                      : null,
+                }),
               ),
             );
             await listings.reload();
@@ -1619,8 +1766,59 @@ export function Chats({ groupsOnly = false }) {
                 }
                 onReply={handleQuickReply}
                 onQuickReact={async (message, emoji) => {
-                  await messageAction(message, "react", { emoji });
+                  const prevReactions = Array.isArray(message.reactions)
+                    ? message.reactions
+                    : [];
+                  const alreadySame = prevReactions.some(
+                    (row) =>
+                      String(row.user) === String(user._id) &&
+                      row.emoji === emoji,
+                  );
+                  const nextReactions = prevReactions.filter(
+                    (row) => String(row.user) !== String(user._id),
+                  );
+                  if (!alreadySame && emoji) {
+                    nextReactions.push({ user: user._id, emoji });
+                  }
+                  const nextEmoji = alreadySame ? "" : emoji;
+
+                  // Optimistically render reaction pill immediately on the bubble
+                  updateMessages((old) =>
+                    old.map((row) =>
+                      row._id === message._id
+                        ? { ...row, reactions: nextReactions }
+                        : row,
+                    ),
+                  );
                   setSelected([]);
+                  try {
+                    const result = await request(
+                      "patch",
+                      `/chat/messages/${message._id}`,
+                      {
+                        action: "react",
+                        emoji: nextEmoji,
+                      },
+                    );
+                    updateMessages((old) =>
+                      old.map((row) =>
+                        row._id === message._id
+                          ? mergeMessage(row, result)
+                          : row,
+                      ),
+                    );
+                    listings.reload();
+                  } catch (err) {
+                    // Roll back optimistic reaction on failure
+                    updateMessages((old) =>
+                      old.map((row) =>
+                        row._id === message._id
+                          ? { ...row, reactions: prevReactions }
+                          : row,
+                      ),
+                    );
+                    showError(err);
+                  }
                 }}
                 onJumpToMessage={handleJumpToMessage}
                 highlightedId={highlightedId}

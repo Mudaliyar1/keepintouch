@@ -193,22 +193,41 @@ export function VoiceRecorder({
   }, []);
 
   const uploadFile = useCallback(
-    async (voiceFile) => {
-      if (!voiceFile || sending) return;
-      setSending(true);
-      try {
-        await send(voiceFile, "voice");
-        if (mountedRef.current) {
-          setFile(null);
-          setElapsed(0);
-        }
-      } catch (err) {
+    (voiceFile, durationSec = elapsed) => {
+      if (!voiceFile) return;
+      const normalizedMime = voiceFile.type?.startsWith("audio/")
+        ? voiceFile.type
+        : voiceFile.name.endsWith(".m4a")
+          ? "audio/mp4"
+          : voiceFile.name.endsWith(".ogg")
+            ? "audio/ogg"
+            : "audio/webm";
+      const safeFile =
+        voiceFile.type === normalizedMime
+          ? voiceFile
+          : new File([voiceFile], voiceFile.name, { type: normalizedMime });
+
+      // Reset recorder UI optimistically so composer Send button never flickers/hides
+      if (previewAudioRef.current) previewAudioRef.current.pause();
+      setPreviewPlaying(false);
+      setFile(null);
+      setElapsed(0);
+      setRecording(false);
+      setSending(false);
+
+      Promise.resolve(
+        send(safeFile, "voice", {
+          kind: "audio",
+          resourceType: "audio",
+          isVoiceNote: true,
+          mimeType: normalizedMime,
+          duration: durationSec,
+        }),
+      ).catch((err) => {
         showError(err);
-      } finally {
-        if (mountedRef.current) setSending(false);
-      }
+      });
     },
-    [send, sending],
+    [send, elapsed],
   );
 
   async function start() {
@@ -252,18 +271,28 @@ export function VoiceRecorder({
           return;
         }
 
-        const ext = mimeType.includes("mp4")
+        const rawMime = recorder.current?.mimeType || "audio/webm";
+        const ext = rawMime.includes("mp4")
           ? "m4a"
-          : mimeType.includes("ogg")
+          : rawMime.includes("ogg")
             ? "ogg"
             : "webm";
-        const voiceFile = new File(recorded, `voice-${Date.now()}.${ext}`, {
-          type: mimeType,
-        });
+        // Force explicit audio/* MIME so browser never tags audio-only WebM as video/webm
+        const audioMime =
+          ext === "m4a"
+            ? "audio/mp4"
+            : ext === "ogg"
+              ? "audio/ogg"
+              : "audio/webm";
+        const voiceFile = new File(
+          recorded,
+          `voice-note-${Date.now()}.${ext}`,
+          { type: audioMime },
+        );
         setWaveBars(snapshotBars);
 
         if (shouldSend) {
-          uploadFile(voiceFile);
+          uploadFile(voiceFile, elapsed);
         } else {
           setFile(voiceFile);
         }

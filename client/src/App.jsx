@@ -7,7 +7,10 @@ import { X } from "lucide-react";
 import { applyAppUpdate } from "./services/appUpdates";
 import "./updates.css";
 import { Busy, ThemeManager, Toast } from "./components/common";
-import { isConversationMutedById } from "./components/chat/chatUtils";
+import {
+  isConversationMutedById,
+  syncExpiredMutes,
+} from "./components/chat/chatUtils";
 import { CallsProvider } from "./components/Calls";
 import {
   PublicLayout,
@@ -302,10 +305,31 @@ function Runtime() {
     socket.on("session:revoked", revoked);
     socket.on("connect_error", error);
     socket.on("disconnect", disconnected);
+    const onMuteSync = () => {
+      syncExpiredMutes({
+        patchSetting: (convoId) =>
+          api
+            .patch(`/chat/${convoId}/settings`, {
+              muted: false,
+              mutedUntil: null,
+            })
+            .catch(() => {}),
+      });
+    };
+    const onVisibility = () => {
+      if (!document.hidden) onMuteSync();
+    };
+    onMuteSync();
+    const muteTimer = setInterval(onMuteSync, 30_000);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("kit:mute-expired", onMuteSync);
     socket.on("notification", notify);
     if (user) socket.on("message", delivered);
     if (user) socket.on("message:pending", pending);
     return () => {
+      clearInterval(muteTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("kit:mute-expired", onMuteSync);
       socket.off("profile", changed);
       socket.off("session:revoked", revoked);
       socket.off("connect_error", error);
