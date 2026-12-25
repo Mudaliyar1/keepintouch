@@ -190,11 +190,17 @@ export function AuthPage({ mode }) {
                   label="Username"
                   name="username"
                   autoComplete="username"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   required
                   minLength={3}
                   maxLength={24}
                   pattern="[A-Za-z0-9_]+"
+                  title="3 to 24 characters: letters, numbers, and underscores only"
                 />
+                <small className="muted auth-field-hint">
+                  3–24 characters · letters, numbers, and underscore (_)
+                </small>
               </>
             )}
             {mode === "login" ? (
@@ -202,6 +208,9 @@ export function AuthPage({ mode }) {
                 label="Email or username"
                 name="identifier"
                 autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={254}
                 required
               />
             ) : (
@@ -210,6 +219,9 @@ export function AuthPage({ mode }) {
                 name="email"
                 type="email"
                 autoComplete="email"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={254}
                 value={address}
                 onChange={(event) => setAddress(event.target.value)}
                 required

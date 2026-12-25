@@ -7,31 +7,46 @@ import React, {
 } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  Bluetooth,
   Camera,
   CameraOff,
+  Check,
   Maximize,
   Maximize2,
   MessageCircle,
   Mic,
   MicOff,
   Minimize2,
+  MonitorUp,
+  MoreHorizontal,
   Phone,
   PhoneIncoming,
   PhoneOff,
   PictureInPicture2,
-  Share2,
+  Search,
+  Smartphone,
   SwitchCamera,
+  UserPlus,
   Video,
   VideoOff,
+  Volume1,
   Volume2,
-  VolumeX,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
 import { useSelector } from "react-redux";
 import { useLocation, useNavigate } from "react-router-dom";
 import { Avatar } from "./common";
-import { emit, refresh, request, showError, socket, store } from "../store";
+import {
+  emit,
+  refresh,
+  request,
+  showError,
+  socket,
+  store,
+  toast,
+} from "../store";
 import { playCallTone, unlockCallAudio } from "../services/callAudio";
 import {
   hasActivePushSubscription,
@@ -57,6 +72,159 @@ function readSavedMinimized() {
     return false;
   }
 }
+function normalizeAudioLabel(raw = "") {
+  let clean = String(raw || "").trim();
+  if (!clean) return "";
+  // Strip Windows/Chrome alias prefixes
+  clean = clean.replace(/^(default|communications)\s*-\s*/i, "");
+  // Strip trailing transport/profile tags like (Bluetooth), (Hands-Free), (Stereo)
+  clean = clean.replace(
+    /\s*\((bluetooth|hands-free[^)]*|stereo|a2dp|le audio|bthhfenum[^)]*)\)\s*$/i,
+    "",
+  );
+  // Strip wrapping device category like "Headphones (OnePlus Nord Buds 2r)"
+  const wrapped = clean.match(
+    /^(?:headphones|headset|earphones|earbuds|speakers?|audio)\s*\(([^()]+)\)\s*$/i,
+  );
+  if (wrapped?.[1]) clean = wrapped[1].trim();
+  // Clean up any leftover dangling spaces or repeated whitespace
+  clean = clean.replace(/\s+/g, " ").trim();
+  return clean;
+}
+
+function deduplicateAudioOutputs(devices = [], btRegex) {
+  // Prefer real device entries over "default" / "communications" aliases
+  const sorted = [...devices].sort((a, b) => {
+    const aAlias = a.deviceId === "default" || a.deviceId === "communications";
+    const bAlias = b.deviceId === "default" || b.deviceId === "communications";
+    return Number(aAlias) - Number(bAlias);
+  });
+
+  const seenNames = new Set();
+  const result = [];
+  for (const device of sorted) {
+    const cleanLabel = normalizeAudioLabel(device.label);
+    const key = cleanLabel.toLowerCase();
+    const isAlias =
+      device.deviceId === "default" || device.deviceId === "communications";
+    if (!cleanLabel) continue;
+    if (isAlias && seenNames.has(key)) continue;
+    if (seenNames.has(key)) continue;
+    seenNames.add(key);
+    result.push({
+      ...device,
+      displayLabel: cleanLabel,
+      isBluetooth: btRegex.test(device.label || "") || btRegex.test(cleanLabel),
+    });
+  }
+  return result;
+}
+
+function ParticipantTile({
+  person,
+  stream,
+  isSelf = false,
+  isMuted = false,
+  isScreenSpotlight = false,
+  audioOutputId = "",
+  onMediaRef,
+}) {
+  const [hasVideo, setHasVideo] = useState(false);
+  const mediaElRef = useRef(null);
+
+  useEffect(() => {
+    if (!stream) {
+      setHasVideo(false);
+      return;
+    }
+    const check = () => {
+      const active = (stream.getVideoTracks?.() || []).some(
+        (t) => t.readyState === "live" && t.enabled,
+      );
+      setHasVideo(active);
+    };
+    check();
+    const tracks = stream.getVideoTracks?.() || [];
+    tracks.forEach((t) => {
+      t.addEventListener("ended", check);
+      t.addEventListener("mute", check);
+      t.addEventListener("unmute", check);
+    });
+    stream.addEventListener?.("addtrack", check);
+    stream.addEventListener?.("removetrack", check);
+    return () => {
+      tracks.forEach((t) => {
+        t.removeEventListener("ended", check);
+        t.removeEventListener("mute", check);
+        t.removeEventListener("unmute", check);
+      });
+      stream.removeEventListener?.("addtrack", check);
+      stream.removeEventListener?.("removetrack", check);
+    };
+  }, [stream]);
+
+  useEffect(() => {
+    const el = mediaElRef.current;
+    if (!el || isSelf) return;
+    if (audioOutputId && typeof el.setSinkId === "function") {
+      el.setSinkId(audioOutputId).catch((err) => {
+        console.warn("setSinkId failed for participant tile", audioOutputId, err);
+      });
+    }
+    el.muted = false;
+    el.volume = 1;
+    if (stream) el.play?.().catch(() => {});
+  }, [audioOutputId, isSelf, stream]);
+
+  const attach = (el) => {
+    mediaElRef.current = el;
+    if (!isSelf) onMediaRef?.(el);
+    if (!el) return;
+    if (el.srcObject !== (stream || null)) el.srcObject = stream || null;
+    if (!isSelf) {
+      el.muted = false;
+      el.volume = 1;
+      if (audioOutputId && typeof el.setSinkId === "function") {
+        el.setSinkId(audioOutputId).catch(() => {});
+      }
+    }
+    if (stream) el.play?.().catch(() => {});
+  };
+
+  return (
+    <div
+      className={`vc-participant-tile ${isScreenSpotlight ? "is-spotlight" : ""} ${!hasVideo ? "is-audio-only" : ""}`}
+    >
+      <video
+        ref={attach}
+        autoPlay
+        playsInline
+        muted={isSelf}
+        data-kit-remote-media={!isSelf ? "true" : undefined}
+        style={{
+          opacity: hasVideo ? 1 : 0,
+          objectFit: isScreenSpotlight ? "contain" : "cover",
+        }}
+      />
+      {!hasVideo && (
+        <div className="vc-tile-avatar-wrap">
+          <span className="vc-tile-avatar-ring">
+            <Avatar person={person} size={64} />
+          </span>
+        </div>
+      )}
+      <div className="vc-tile-label">
+        <span>{isSelf ? "You" : person?.name || "Participant"}</span>
+        {isMuted && (
+          <span className="vc-tile-muted" aria-label="Muted">
+            <MicOff size={11} />
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function CallsProvider({ children }) {
   const user = useSelector((state) => state.user);
   const navigate = useNavigate();
@@ -73,6 +241,12 @@ export function CallsProvider({ children }) {
   const answerPlayed = useRef(call?.status === "answered" ? call._id : null);
   const restored = useRef(false);
   const pc = useRef(null);
+  const peersRef = useRef(new Map());
+  const remoteStreamsRef = useRef(new Map());
+  const iceQueuesRef = useRef(new Map());
+  const participantsRef = useRef(new Map());
+  const screenStreamRef = useRef(null);
+  const prevCamTrackRef = useRef(null);
   const applyingAnswers = useRef(new WeakSet());
   const local = useRef(null);
   const remote = useRef(null);
@@ -80,15 +254,53 @@ export function CallsProvider({ children }) {
   const disconnectTimer = useRef(null);
   const [stream, setStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
+  const [remotePeers, setRemotePeers] = useState([]);
   const [remoteTrackTick, setRemoteTrackTick] = useState(0);
   const pipAudioRef = useRef(null);
+  const remoteAudioRef = useRef(null);
+  const remoteAudioRefs = useRef({});
+  const selectedOutputIdRef = useRef("");
+  const [selectedOutputId, setSelectedOutputId] = useState("");
   const [connection, setConnection] = useState("Connecting");
   const [muted, setMuted] = useState(false);
-  const [speakerOn, setSpeakerOn] = useState(true);
+  const [speakerOn, setSpeakerOn] = useState(false);
+  const [audioOutputs, setAudioOutputs] = useState([]);
+  const [audioRoute, setAudioRoute] = useState("earpiece");
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
+  const audioMenuRef = useRef(null);
   const [camera, setCamera] = useState(true);
+  const [switchingMode, setSwitchingMode] = useState(false);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [isRemoteScreenSharing, setIsRemoteScreenSharing] = useState(false);
+  const [remoteScreenHeuristic, setRemoteScreenHeuristic] = useState(false);
+  const [isSelfPrimary, setIsSelfPrimary] = useState(false);
+  const [viewport, setViewport] = useState(() => ({
+    w: typeof window !== "undefined" ? window.innerWidth : 390,
+    h: typeof window !== "undefined" ? window.innerHeight : 844,
+  }));
+  const primaryVideoRef = useRef(null);
+  const miniVideoRef = useRef(null);
+  const dragBoundsRef = useRef(null);
+  const miniPointerStartRef = useRef(null);
+  const pipPointerStartRef = useRef(null);
+  const screenTrackRef = useRef(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreMenuRef = useRef(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addQuery, setAddQuery] = useState("");
+  const [addContacts, setAddContacts] = useState([]);
+  const [addLoading, setAddLoading] = useState(false);
   const [switching, setSwitching] = useState(false);
   const switchingCamera = useRef(false);
   const facingModeRef = useRef("user");
+  const [facingMode, setFacingMode] = useState("user");
+  const [videoControlsVisible, setVideoControlsVisible] = useState(true);
+  const [selfPipPos, setSelfPipPos] = useState(null);
+  const [selfPipCorner, setSelfPipCorner] = useState("bottom-right");
+  const selfPipRef = useRef(null);
+  const selfPipDragRef = useRef(null);
+  const selfPipDraggingRef = useRef(false);
+  const selfPipDidDragRef = useRef(false);
   const [duration, setDuration] = useState(0);
   const [dockPos, setDockPos] = useState(null);
   const [pipCorner, setPipCorner] = useState("top-right");
@@ -130,14 +342,58 @@ export function CallsProvider({ children }) {
       if (call) sessionStorage.setItem(CALL_MIN_KEY, minimized ? "1" : "0");
     } catch {}
   }, [minimized, call?._id]);
+  function syncRemotePeersState() {
+    const entries = [];
+    for (const [peerId, peerStream] of remoteStreamsRef.current.entries()) {
+      entries.push({
+        id: peerId,
+        stream: peerStream,
+        person: participantsRef.current.get(peerId) || { _id: peerId, name: "Participant" },
+      });
+    }
+    setRemotePeers(entries);
+  }
+  function closePeer(peerId) {
+    const conn = peersRef.current.get(peerId);
+    if (conn) {
+      try {
+        conn.onconnectionstatechange = null;
+        conn.oniceconnectionstatechange = null;
+        conn.close();
+      } catch {}
+      peersRef.current.delete(peerId);
+    }
+    remoteStreamsRef.current.delete(peerId);
+    iceQueuesRef.current.delete(peerId);
+    participantsRef.current.delete(peerId);
+    if (pc.current === conn) pc.current = null;
+    syncRemotePeersState();
+  }
   function resetPeer() {
     clearTimeout(disconnectTimer.current);
-    if (pc.current) pc.current.onconnectionstatechange = null;
-    pc.current?.close();
+    for (const conn of peersRef.current.values()) {
+      try {
+        conn.onconnectionstatechange = null;
+        conn.oniceconnectionstatechange = null;
+        conn.close();
+      } catch {}
+    }
+    peersRef.current.clear();
+    remoteStreamsRef.current.clear();
+    iceQueuesRef.current.clear();
+    participantsRef.current.clear();
+    if (pc.current) {
+      try {
+        pc.current.onconnectionstatechange = null;
+        pc.current.oniceconnectionstatechange = null;
+        pc.current.close();
+      } catch {}
+    }
     pc.current = null;
     remote.current = null;
     candidates.current = [];
     setRemoteStream(null);
+    setRemotePeers([]);
   }
   function pipTargetVideo() {
     const remoteEl = remoteVideo.current;
@@ -254,18 +510,466 @@ export function CallsProvider({ children }) {
     mutedRef.current = nextMuted;
     setMuted(nextMuted);
   }
-  function toggleSpeaker() {
-    setSpeakerOn((prev) => {
-      const next = !prev;
-      if (remoteVideo.current) remoteVideo.current.muted = !next;
-      return next;
-    });
+  const BT_DEVICE_RE =
+    /bluetooth|airpods|buds|headset|headphone|earphone|earbuds|hands-free|wh-|wf-|boat|oneplus|jbl|bose|sony|beats|jabra|pixel\s?buds|galaxy\s?buds/i;
+
+  async function refreshAudioOutputs() {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter((d) => d.kind === "audiooutput");
+      setAudioOutputs(outputs);
+      return outputs;
+    } catch {
+      return [];
+    }
+  }
+
+  const applyAudioOutput = async (deviceId) => {
+    if (!deviceId) return;
+    selectedOutputIdRef.current = deviceId;
+    setSelectedOutputId(deviceId);
+
+    // Collect every remote audio/video element currently playing the call
+    const mediaEls = [
+      ...new Set(
+        [
+          remoteAudioRef.current,
+          ...Object.values(remoteAudioRefs.current || {}),
+          remoteVideo.current,
+          pipAudioRef.current,
+          ...document.querySelectorAll("[data-kit-remote-media='true']"),
+        ].filter(Boolean),
+      ),
+    ];
+
+    for (const el of mediaEls) {
+      if (el.dataset?.kitKeepMuted === "true") continue;
+      if (typeof el.setSinkId === "function") {
+        try {
+          await el.setSinkId(deviceId);
+        } catch (err) {
+          console.warn("setSinkId failed for device", deviceId, err);
+        }
+      }
+      // Ensure the element stays unmuted and actively playing after switching sink
+      el.muted = false;
+      el.volume = 1;
+      el.play?.().catch(() => {});
+    }
+  };
+
+  const resolveOutputDeviceId = (routeKey, outputs = []) => {
+    if (routeKey === "speaker") {
+      const nonAliasSpeaker = outputs.find(
+        (d) =>
+          d.deviceId !== "default" &&
+          d.deviceId !== "communications" &&
+          !BT_DEVICE_RE.test(d.label || "") &&
+          /speaker|loud|external/i.test(d.label || ""),
+      );
+      if (nonAliasSpeaker?.deviceId) return nonAliasSpeaker.deviceId;
+      const anySpeaker = outputs.find(
+        (d) =>
+          !BT_DEVICE_RE.test(d.label || "") &&
+          /speaker|loud|external/i.test(d.label || ""),
+      );
+      return anySpeaker?.deviceId || "default";
+    }
+    if (routeKey === "earpiece") {
+      const handset = outputs.find(
+        (d) =>
+          d.deviceId !== "default" &&
+          d.deviceId !== "communications" &&
+          !BT_DEVICE_RE.test(d.label || "") &&
+          /earpiece|handset/i.test(d.label || ""),
+      );
+      if (handset?.deviceId) return handset.deviceId;
+      const comm = outputs.find((d) => d.deviceId === "communications");
+      return comm?.deviceId || "default";
+    }
+    return routeKey;
+  };
+
+  async function applyAudioRoute(routeKey, deviceLabel = "") {
+    setAudioMenuOpen(false);
+    setAudioRoute(routeKey);
+    const isSpeaker = routeKey === "speaker";
+    setSpeakerOn(isSpeaker);
+
+    const outputs = await refreshAudioOutputs();
+    const targetId = resolveOutputDeviceId(
+      routeKey,
+      outputs.length ? outputs : audioOutputs,
+    );
+    await applyAudioOutput(targetId);
+
+    if (routeKey === "speaker") {
+      store.dispatch(toast("Speaker on"));
+    } else if (routeKey === "earpiece") {
+      store.dispatch(toast("Phone earpiece active"));
+    } else {
+      store.dispatch(
+        toast(
+          deviceLabel ? `Audio routed to ${deviceLabel}` : "Bluetooth active",
+        ),
+      );
+    }
+  }
+
+  async function handleSpeakerClick() {
+    const outputs = await refreshAudioOutputs();
+    const btDevices = outputs.filter((d) => BT_DEVICE_RE.test(d.label || ""));
+    if (btDevices.length > 0 || outputs.length > 2) {
+      setMoreOpen(false);
+      setAudioMenuOpen((open) => !open);
+      return;
+    }
+    const nextRoute = audioRoute === "speaker" ? "earpiece" : "speaker";
+    applyAudioRoute(nextRoute);
+  }
+  async function toggleVideoMode() {
+    const active = current.current;
+    if (!active || active.otherDevice || active.status !== "answered" || switchingMode) {
+      return;
+    }
+    const conn = pc.current;
+    if (!conn) return;
+    setSwitchingMode(true);
+    try {
+      if (active.type !== "video") {
+        // Voice -> Video
+        const videoStream = await acquireMedia({
+          video: { facingMode: facingModeRef.current || "user" },
+        });
+        const newTrack = videoStream.getVideoTracks()[0];
+        if (!newTrack) throw new Error("No camera track available.");
+
+        let localStream = local.current;
+        if (localStream) {
+          localStream.getVideoTracks().forEach((t) => {
+            t.stop();
+            localStream.removeTrack(t);
+          });
+          localStream.addTrack(newTrack);
+        } else {
+          localStream = new MediaStream([newTrack]);
+          local.current = localStream;
+        }
+        setStream(new MediaStream(localStream.getTracks()));
+
+        const sender = conn
+          .getSenders()
+          .find((s) => s.track?.kind === "video");
+        if (sender) {
+          await sender.replaceTrack(newTrack);
+        } else {
+          conn.addTrack(newTrack, localStream);
+        }
+
+        const offer = await conn.createOffer();
+        await conn.setLocalDescription(offer);
+        await emit("call:offer", {
+          id: active._id,
+          signal: { type: offer.type, sdp: offer.sdp },
+        });
+
+        cameraRef.current = true;
+        setCamera(true);
+        update({ ...active, type: "video" });
+      } else {
+        // Video -> Voice
+        if (screenTrackRef.current) {
+          screenTrackRef.current.stop();
+          screenTrackRef.current = null;
+          setScreenSharing(false);
+        }
+        const localStream = local.current;
+        if (localStream) {
+          localStream.getVideoTracks().forEach((t) => {
+            t.stop();
+            localStream.removeTrack(t);
+          });
+          setStream(new MediaStream(localStream.getTracks()));
+        }
+        const sender = conn
+          .getSenders()
+          .find((s) => s.track?.kind === "video");
+        if (sender) {
+          if (typeof conn.removeTrack === "function") {
+            conn.removeTrack(sender);
+          } else {
+            await sender.replaceTrack(null);
+          }
+        }
+        const offer = await conn.createOffer();
+        await conn.setLocalDescription(offer);
+        await emit("call:offer", {
+          id: active._id,
+          signal: { type: offer.type, sdp: offer.sdp },
+        });
+
+        cameraRef.current = false;
+        setCamera(false);
+        update({ ...active, type: "voice" });
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setSwitchingMode(false);
+    }
+  }
+  async function stopScreenShare() {
+    const active = current.current;
+    const screenStream = screenStreamRef.current;
+    if (screenStream) {
+      screenStream.getTracks().forEach((t) => {
+        try {
+          t.onended = null;
+          t.stop();
+        } catch {}
+      });
+      screenStreamRef.current = null;
+    }
+    if (screenTrackRef.current) {
+      try {
+        screenTrackRef.current.onended = null;
+        screenTrackRef.current.stop();
+      } catch {}
+      screenTrackRef.current = null;
+    }
+    setScreenSharing(false);
+    setIsSelfPrimary(false);
+    if (active) {
+      emit("call:media-state", { id: active._id, screen: false }).catch(
+        () => {},
+      );
+    }
+
+    const camTrack =
+      prevCamTrackRef.current?.readyState === "live"
+        ? prevCamTrackRef.current
+        : local.current
+            ?.getVideoTracks()
+            .find((t) => t.readyState === "live") || null;
+    prevCamTrackRef.current = null;
+
+    const peerEntries = [...peersRef.current.entries()];
+    if (pc.current && !peerEntries.some(([, c]) => c === pc.current)) {
+      peerEntries.push([active?.peer?._id || "", pc.current]);
+    }
+    for (const [peerId, conn] of peerEntries) {
+      try {
+        const sender = conn.getSenders().find((s) => s.track?.kind === "video");
+        if (sender) {
+          if (camTrack) {
+            await sender.replaceTrack(camTrack);
+          } else {
+            if (typeof conn.removeTrack === "function") {
+              try {
+                conn.removeTrack(sender);
+              } catch {
+                await sender.replaceTrack(null);
+              }
+            } else {
+              await sender.replaceTrack(null);
+            }
+            if (active && active.status === "answered") {
+              const offer = await conn.createOffer();
+              await conn.setLocalDescription(offer);
+              await emit("call:offer", {
+                id: active._id,
+                ...(active.group && peerId ? { target: peerId } : {}),
+                signal: { type: offer.type, sdp: offer.sdp },
+              });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    if (!camTrack && active && active.type === "video") {
+      cameraRef.current = false;
+      setCamera(false);
+      update({ ...active, type: "voice" });
+    }
+    store.dispatch(toast("Screen sharing stopped"));
+  }
+  async function startScreenShare() {
+    const active = current.current;
+    if (!active || active.otherDevice) return;
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      store.dispatch(toast("Screen sharing isn't supported on this browser"));
+      return;
+    }
+    try {
+      const display = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      const track = display.getVideoTracks()[0];
+      if (!track) {
+        display.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      track.contentHint = "detail";
+      screenStreamRef.current = display;
+      screenTrackRef.current = track;
+      prevCamTrackRef.current =
+        local.current?.getVideoTracks().find((t) => t.readyState === "live") ||
+        null;
+
+      // Replace or add video track on every active peer connection
+      const peerEntries = [...peersRef.current.entries()];
+      if (pc.current && !peerEntries.some(([, c]) => c === pc.current)) {
+        peerEntries.push([active.peer?._id || "", pc.current]);
+      }
+
+      for (const [peerId, conn] of peerEntries) {
+        try {
+          const videoSender = conn
+            .getSenders()
+            .find((s) => s.track?.kind === "video");
+          if (videoSender) {
+            await videoSender.replaceTrack(track);
+          } else {
+            conn.addTrack(track, display);
+            const offer = await conn.createOffer();
+            await conn.setLocalDescription(offer);
+            await emit("call:offer", {
+              id: active._id,
+              ...(active.group && peerId ? { target: peerId } : {}),
+              signal: { type: offer.type, sdp: offer.sdp },
+            });
+          }
+        } catch {}
+      }
+
+      track.onended = () => {
+        stopScreenShare().catch(() => {});
+      };
+      setScreenSharing(true);
+      // On a voice-only call (no remote video yet), show your shared screen on the main stage
+      if (active.type !== "video") {
+        setIsSelfPrimary(true);
+      }
+      emit("call:media-state", { id: active._id, screen: true }).catch(
+        () => {},
+      );
+      store.dispatch(toast("Sharing your screen"));
+    } catch (err) {
+      if (err?.name !== "NotAllowedError") showError(err);
+    }
+  }
+  async function toggleScreenShare() {
+    if (screenSharing) {
+      await stopScreenShare();
+      return;
+    }
+    await startScreenShare();
+  }
+  async function openAddSheet() {
+    setMoreOpen(false);
+    setAddQuery("");
+    setAddOpen(true);
+    setAddLoading(true);
+    try {
+      const [connRes, convRes] = await Promise.allSettled([
+        request("get", "/users/connections"),
+        request("get", "/chat/conversations"),
+      ]);
+
+      const excludedIds = new Set();
+      const addExcluded = (value) => {
+        const id = value ? String(value) : "";
+        if (id) excludedIds.add(id);
+      };
+      addExcluded(user?._id || user?.id);
+      addExcluded(current.current?.peer?._id || current.current?.peer?.id);
+      remotePeers.forEach((entry) => {
+        addExcluded(entry?.id);
+        addExcluded(entry?.person?._id || entry?.person?.id);
+      });
+      if (participantsRef.current?.forEach) {
+        participantsRef.current.forEach((person, id) => {
+          addExcluded(id);
+          addExcluded(person?._id || person?.id);
+        });
+      }
+
+      const unique = new Map();
+      const addCandidate = (person, keyFallback = "") => {
+        if (!person || typeof person !== "object") return;
+        const uid = String(person._id || person.id || "");
+        if (!uid || excludedIds.has(uid)) return;
+        const existing = unique.get(uid);
+        if (existing) {
+          unique.set(uid, {
+            ...existing,
+            user: {
+              ...existing.user,
+              ...person,
+              online: Boolean(existing.user.online || person.online),
+            },
+          });
+          return;
+        }
+        unique.set(uid, {
+          _id: keyFallback || uid,
+          user: person,
+        });
+      };
+
+      if (connRes.status === "fulfilled") {
+        const rows = Array.isArray(connRes.value)
+          ? connRes.value
+          : Array.isArray(connRes.value?.connections)
+            ? connRes.value.connections
+            : [];
+        rows.forEach((row) => {
+          if (row?.state === "accepted" && row.user) {
+            addCandidate(row.user, row._id);
+          }
+        });
+      }
+
+      if (convRes.status === "fulfilled") {
+        const convs = Array.isArray(convRes.value)
+          ? convRes.value
+          : Array.isArray(convRes.value?.conversations)
+            ? convRes.value.conversations
+            : [];
+        convs.forEach((conv) => {
+          if (conv?.peer) addCandidate(conv.peer, conv._id);
+          if (Array.isArray(conv?.members)) {
+            conv.members.forEach((member) => {
+              addCandidate(member?.user || member);
+            });
+          }
+        });
+      }
+
+      const merged = [...unique.values()].sort(
+        (a, b) =>
+          Number(Boolean(b.user?.online)) - Number(Boolean(a.user?.online)) ||
+          String(a.user?.name || "").localeCompare(String(b.user?.name || "")),
+      );
+      setAddContacts(merged);
+    } catch (err) {
+      console.warn("Failed to load call contacts:", err);
+      setAddContacts([]);
+    } finally {
+      setAddLoading(false);
+    }
   }
   function toggleCamera() {
+    const tracks = local.current?.getVideoTracks() || [];
+    if (!tracks.length) {
+      store.dispatch(toast("Turn on video call to enable your camera"));
+      return;
+    }
     const nextCamera = !cameraRef.current;
-    local.current
-      ?.getVideoTracks()
-      .forEach((track) => (track.enabled = nextCamera));
+    tracks.forEach((track) => (track.enabled = nextCamera));
     cameraRef.current = nextCamera;
     setCamera(nextCamera);
   }
@@ -278,11 +982,37 @@ export function CallsProvider({ children }) {
     lastRecoveryRef.current = 0;
     local.current?.getTracks().forEach((track) => track.stop());
     local.current = null;
+    screenStreamRef.current?.getTracks().forEach((track) => {
+      try {
+        track.onended = null;
+        track.stop();
+      } catch {}
+    });
+    screenStreamRef.current = null;
+    screenTrackRef.current?.stop();
+    screenTrackRef.current = null;
+    prevCamTrackRef.current = null;
+    setScreenSharing(false);
+    setIsRemoteScreenSharing(false);
+    setRemoteScreenHeuristic(false);
+    setIsSelfPrimary(false);
+    setMoreOpen(false);
+    setAudioMenuOpen(false);
+    setAddOpen(false);
+    setSwitchingMode(false);
     setStream(null);
     setMuted(false);
-    setSpeakerOn(true);
+    setSpeakerOn(false);
+    setAudioRoute("earpiece");
+    selectedOutputIdRef.current = "";
+    setSelectedOutputId("");
+    remoteAudioRefs.current = {};
     setCamera(true);
     facingModeRef.current = "user";
+    setFacingMode("user");
+    setVideoControlsVisible(true);
+    setSelfPipPos(null);
+    setSelfPipCorner("bottom-right");
     setDuration(0);
     setConnection("Connecting");
     setMinimized(false);
@@ -351,27 +1081,90 @@ export function CallsProvider({ children }) {
       await request("post", `/calls/${id}/${action}`).catch(() => {});
     }
   }
-  async function peer(id) {
-    if (pc.current) return pc.current;
+  async function peer(id, targetPeerId = "") {
+    const mapKey = targetPeerId || "__primary__";
+    const existing = peersRef.current.get(mapKey);
+    if (existing) return existing;
+    if (!targetPeerId && pc.current) return pc.current;
     const iceServers = await request("get", "/calls/ice");
     if (current.current?._id !== id) throw new Error("Call has ended");
     const connection = new RTCPeerConnection({ iceServers });
-    pc.current = connection;
-    for (const track of local.current?.getTracks() || [])
-      connection.addTrack(track, local.current);
+    peersRef.current.set(mapKey, connection);
+    if (!targetPeerId || peersRef.current.size === 1) pc.current = connection;
+
+    for (const track of local.current?.getTracks() || []) {
+      try {
+        connection.addTrack(track, local.current);
+      } catch {}
+    }
+    if (screenTrackRef.current?.readyState === "live") {
+      try {
+        const sender = connection
+          .getSenders()
+          .find((s) => s.track?.kind === "video");
+        if (sender) sender.replaceTrack(screenTrackRef.current).catch(() => {});
+        else
+          connection.addTrack(
+            screenTrackRef.current,
+            screenStreamRef.current || local.current,
+          );
+      } catch {}
+    }
+
     connection.ontrack = (event) => {
-      remote.current = event.streams[0] || new MediaStream([event.track]);
-      setRemoteStream(remote.current);
+      const incomingStream =
+        event.streams[0] || new MediaStream([event.track]);
+      if (targetPeerId) {
+        remoteStreamsRef.current.set(targetPeerId, incomingStream);
+        syncRemotePeersState();
+      }
+      if (!targetPeerId || remoteStreamsRef.current.size <= 1) {
+        remote.current = incomingStream;
+        setRemoteStream(incomingStream);
+      }
     };
     connection.onicecandidate = (event) => {
-      if (event.candidate)
-        emit("call:ice", { id, signal: event.candidate.toJSON() }).catch(
-          showError,
-        );
+      if (event.candidate) {
+        emit("call:ice", {
+          id,
+          ...(targetPeerId ? { target: targetPeerId } : {}),
+          signal: event.candidate.toJSON(),
+        }).catch(() => {});
+      }
+    };
+    connection.oniceconnectionstatechange = async () => {
+      if (current.current?._id !== id) return;
+      if (
+        connection.iceConnectionState === "failed" &&
+        document.visibilityState === "visible" &&
+        navigator.onLine &&
+        socket.connected &&
+        current.current?.status === "answered" &&
+        !current.current.otherDevice
+      ) {
+        try {
+          if (typeof connection.restartIce === "function") {
+            connection.restartIce();
+          }
+          const offer = await connection.createOffer({ iceRestart: true });
+          await connection.setLocalDescription(offer);
+          await emit("call:offer", {
+            id,
+            ...(targetPeerId ? { target: targetPeerId } : {}),
+            signal: { type: offer.type, sdp: offer.sdp },
+          });
+        } catch {}
+      }
     };
     connection.onconnectionstatechange = () => {
       if (current.current?._id !== id) return;
       setConnection(connection.connectionState);
+      if (targetPeerId && current.current?.group) {
+        if (connection.connectionState === "failed") {
+          closePeer(targetPeerId);
+        }
+        return;
+      }
       clearTimeout(disconnectTimer.current);
       if (
         connection.connectionState === "disconnected" ||
@@ -395,10 +1188,17 @@ export function CallsProvider({ children }) {
     };
     return connection;
   }
-  async function flush(connection) {
-    for (const candidate of candidates.current)
-      await connection.addIceCandidate(candidate);
-    candidates.current = [];
+  async function flush(connection, targetPeerId = "") {
+    const queue = targetPeerId
+      ? iceQueuesRef.current.get(targetPeerId) || []
+      : candidates.current;
+    for (const candidate of queue) {
+      try {
+        await connection.addIceCandidate(candidate);
+      } catch {}
+    }
+    if (targetPeerId) iceQueuesRef.current.set(targetPeerId, []);
+    else candidates.current = [];
   }
   async function ensureLiveMedia(type, expectedId) {
     const cur = local.current;
@@ -636,27 +1436,73 @@ export function CallsProvider({ children }) {
           if (current.current?._id === row._id) { showError(err); end(); }
         }
     };
-    const offer = async ({ id, signal }) => {
-      if (current.current?._id !== id || current.current.otherDevice) return;
+    const participantJoined = async (row) => {
+      const active = current.current;
+      if (!active || active._id !== row._id || active.otherDevice) return;
+      const joinedId = String(row.user || row.peer?._id || "");
+      if (!joinedId || joinedId === String(user?._id || "")) return;
+      if (row.peer) participantsRef.current.set(joinedId, row.peer);
       try {
-        if (pc.current) resetPeer();
-        const connection = await peer(id);
+        const conn = await peer(row._id, joinedId);
+        const offer = await conn.createOffer();
+        await conn.setLocalDescription(offer);
+        await emit("call:offer", {
+          id: row._id,
+          target: joinedId,
+          signal: { type: offer.type, sdp: offer.sdp },
+        });
+      } catch {}
+    };
+    const participantLeft = (row) => {
+      const active = current.current;
+      if (!active || active._id !== row._id) return;
+      const leftId = String(row.user || "");
+      if (leftId) closePeer(leftId);
+    };
+    const offer = async ({ id, from, signal }) => {
+      const active = current.current;
+      if (!active || active._id !== id || active.otherDevice) return;
+      const targetPeerId = active.group && from ? String(from) : "";
+      try {
+        const mapKey = targetPeerId || "__primary__";
+        // Reuse existing 1:1 connection for mid-call renegotiations (e.g., voice -> screen share)
+        const canReusePrimary =
+          !targetPeerId &&
+          !active.group &&
+          pc.current &&
+          pc.current.connectionState !== "closed" &&
+          pc.current.connectionState !== "failed" &&
+          pc.current.signalingState !== "closed";
+        if (!targetPeerId && pc.current && !active.group && !canReusePrimary) {
+          resetPeer();
+        }
+        const connection = await peer(id, targetPeerId);
         await connection.setRemoteDescription(signal);
-        await flush(connection);
+        await flush(connection, targetPeerId);
         const answer = await connection.createAnswer();
         await connection.setLocalDescription(answer);
         await emit("call:answer", {
           id,
+          ...(targetPeerId ? { target: targetPeerId } : {}),
           signal: { type: answer.type, sdp: answer.sdp },
         });
+        if (!peersRef.current.has(mapKey)) {
+          peersRef.current.set(mapKey, connection);
+        }
       } catch (err) {
-        showError(err);
-        end();
+        if (!targetPeerId) {
+          showError(err);
+          end();
+        }
       }
     };
-    const answer = async ({ id, signal }) => {
-      if (current.current?._id !== id || current.current.otherDevice) return;
-      const connection = pc.current;
+    const answer = async ({ id, from, signal }) => {
+      const active = current.current;
+      if (!active || active._id !== id || active.otherDevice) return;
+      const targetPeerId = active.group && from ? String(from) : "";
+      const connection = targetPeerId
+        ? peersRef.current.get(targetPeerId)
+        : pc.current;
       if (
         !connection ||
         signal?.type !== "answer" ||
@@ -666,9 +1512,9 @@ export function CallsProvider({ children }) {
       applyingAnswers.current.add(connection);
       try {
         await connection.setRemoteDescription(signal);
-        if (pc.current === connection) await flush(connection);
+        await flush(connection, targetPeerId);
       } catch (err) {
-        if (pc.current === connection && current.current?._id === id) {
+        if (!targetPeerId && pc.current === connection && current.current?._id === id) {
           showError(err);
           end();
         }
@@ -676,14 +1522,34 @@ export function CallsProvider({ children }) {
         applyingAnswers.current.delete(connection);
       }
     };
-    const ice = async ({ id, signal }) => {
-      if (current.current?._id !== id || current.current.otherDevice) return;
+    const ice = async ({ id, from, signal }) => {
+      const active = current.current;
+      if (!active || active._id !== id || active.otherDevice) return;
+      const targetPeerId = active.group && from ? String(from) : "";
+      const connection = targetPeerId
+        ? peersRef.current.get(targetPeerId)
+        : pc.current;
       try {
-        if (pc.current?.remoteDescription)
-          await pc.current.addIceCandidate(signal);
-        else candidates.current.push(signal);
-      } catch (err) {
-        showError(err);
+        if (connection?.remoteDescription) {
+          await connection.addIceCandidate(signal);
+        } else if (targetPeerId) {
+          const list = iceQueuesRef.current.get(targetPeerId) || [];
+          list.push(signal);
+          iceQueuesRef.current.set(targetPeerId, list);
+        } else {
+          candidates.current.push(signal);
+        }
+      } catch {}
+    };
+    const mediaState = (row) => {
+      const active = current.current;
+      if (!active || active._id !== row?.id) return;
+      if (String(row?.from || "") === String(user?._id || user?.id || "")) {
+        return;
+      }
+      if (typeof row?.screen === "boolean") {
+        setIsRemoteScreenSharing(row.screen);
+        if (!row.screen) setRemoteScreenHeuristic(false);
       }
     };
     const ended = (row) => {
@@ -699,6 +1565,9 @@ export function CallsProvider({ children }) {
       "call:rejoin": rejoin,
       "call:availability": availability,
       "call:accepted": accepted,
+      "call:participant-joined": participantJoined,
+      "call:participant-left": participantLeft,
+      "call:media-state": mediaState,
       "call:offer": offer,
       "call:answer": answer,
       "call:ice": ice,
@@ -758,6 +1627,13 @@ export function CallsProvider({ children }) {
     const el = remoteVideo.current;
     if (el) {
       if (el.srcObject !== remoteStream) el.srcObject = remoteStream;
+      if (el.dataset?.kitKeepMuted !== "true") {
+        el.muted = false;
+        el.volume = 1;
+        if (selectedOutputIdRef.current && typeof el.setSinkId === "function") {
+          el.setSinkId(selectedOutputIdRef.current).catch(() => {});
+        }
+      }
       if (remoteStream) el.play?.().catch(() => {});
       const keepPlaying = () => el.play?.().catch(() => {});
       el.addEventListener("leavepictureinpicture", keepPlaying);
@@ -765,11 +1641,79 @@ export function CallsProvider({ children }) {
     }
   }, [remoteStream, call?.status, minimized]);
   useEffect(() => {
+    refreshAudioOutputs();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onDeviceChange = () => {
+      refreshAudioOutputs().then((outputs) => {
+        setAudioRoute((currentRoute) => {
+          if (currentRoute === "earpiece" || currentRoute === "speaker") {
+            return currentRoute;
+          }
+          const stillPresent = outputs.some((d) => d.deviceId === currentRoute);
+          if (!stillPresent) {
+            const fallbackId = resolveOutputDeviceId("earpiece", outputs);
+            applyAudioOutput(fallbackId);
+            return "earpiece";
+          }
+          return currentRoute;
+        });
+      });
+    };
+    md.addEventListener("devicechange", onDeviceChange);
+    return () => md.removeEventListener("devicechange", onDeviceChange);
+  }, []);
+  useEffect(() => {
+    if (!audioMenuOpen) return;
+    const onDown = (event) => {
+      if (!audioMenuRef.current?.contains(event.target)) {
+        setAudioMenuOpen(false);
+      }
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") setAudioMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [audioMenuOpen]);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (event) => {
+      if (!moreMenuRef.current?.contains(event.target)) setMoreOpen(false);
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen]);
+  useEffect(() => {
+    if (!addOpen) return;
+    const onKey = (event) => {
+      if (event.key === "Escape") setAddOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [addOpen]);
+  useEffect(() => {
     const audioEl = pipAudioRef.current;
     if (!audioEl) return;
     if (audioEl.srcObject !== remoteStream) audioEl.srcObject = remoteStream;
+    audioEl.muted = false;
+    audioEl.volume = 1;
+    if (selectedOutputIdRef.current && typeof audioEl.setSinkId === "function") {
+      audioEl.setSinkId(selectedOutputIdRef.current).catch(() => {});
+    }
     if (remoteStream) audioEl.play?.().catch(() => {});
-  }, [remoteStream, minimized, call?.status, speakerOn]);
+  }, [remoteStream, minimized, call?.status, selectedOutputId]);
   useEffect(() => {
     if (!remoteStream) return;
     const bump = () => setRemoteTrackTick((n) => n + 1);
@@ -874,43 +1818,186 @@ export function CallsProvider({ children }) {
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [call?.status, call?.answeredAt]);
-  async function switchCamera() {
+  useEffect(() => {
+    const onResize = () =>
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  useEffect(() => {
+    if (!remoteStream) {
+      setRemoteScreenHeuristic(false);
+      return;
+    }
+    const inspect = () => {
+      const track = remoteStream.getVideoTracks?.()[0];
+      if (!track || track.readyState !== "live") {
+        setRemoteScreenHeuristic(false);
+        return;
+      }
+      const settings = track.getSettings?.() || {};
+      const byLabel =
+        /screen|window|tab|monitor|display|desktop|share|surface|presentation/i.test(
+          track.label || "",
+        );
+      const byHint =
+        track.contentHint === "detail" || track.contentHint === "text";
+      const bySurface = Boolean(settings.displaySurface);
+      const activeRemoteEl =
+        remoteVideo.current || primaryVideoRef.current || miniVideoRef.current;
+      const vw = activeRemoteEl?.videoWidth || settings.width || 0;
+      const vh = activeRemoteEl?.videoHeight || settings.height || 0;
+      const isPortraitViewport = window.innerHeight > window.innerWidth;
+      const byAspect =
+        vw > 0 && vh > 0 && isPortraitViewport && vw / vh > 1.5;
+      setRemoteScreenHeuristic(byLabel || byHint || bySurface || byAspect);
+    };
+    inspect();
+    const tracks = remoteStream.getVideoTracks?.() || [];
+    tracks.forEach((t) => {
+      t.addEventListener("unmute", inspect);
+      t.addEventListener("ended", inspect);
+    });
+    const elA = primaryVideoRef.current;
+    const elB = miniVideoRef.current;
+    elA?.addEventListener("loadedmetadata", inspect);
+    elA?.addEventListener("resize", inspect);
+    elB?.addEventListener("loadedmetadata", inspect);
+    elB?.addEventListener("resize", inspect);
+    window.addEventListener("resize", inspect);
+    remoteStream.addEventListener?.("addtrack", inspect);
+    remoteStream.addEventListener?.("removetrack", inspect);
+    return () => {
+      tracks.forEach((t) => {
+        t.removeEventListener("unmute", inspect);
+        t.removeEventListener("ended", inspect);
+      });
+      elA?.removeEventListener("loadedmetadata", inspect);
+      elA?.removeEventListener("resize", inspect);
+      elB?.removeEventListener("loadedmetadata", inspect);
+      elB?.removeEventListener("resize", inspect);
+      window.removeEventListener("resize", inspect);
+      remoteStream.removeEventListener?.("addtrack", inspect);
+      remoteStream.removeEventListener?.("removetrack", inspect);
+    };
+  }, [remoteStream, remoteTrackTick, isSelfPrimary, minimized, screenSharing, isRemoteScreenSharing]);
+  useEffect(() => {
+    const showVideoStage =
+      Boolean(call) &&
+      !call.otherDevice &&
+      call.status === "answered" &&
+      (call.type === "video" || screenSharing || isRemoteScreenSharing || remoteScreenHeuristic);
+    if (minimized || !showVideoStage) {
+      return;
+    }
+    if (remotePeers.length >= 2) return;
+    const primaryEl = primaryVideoRef.current;
+    const miniEl = miniVideoRef.current;
+    const localVisualStream =
+      screenSharing && screenStreamRef.current
+        ? screenStreamRef.current
+        : stream;
+    const primarySrc = isSelfPrimary ? localVisualStream : remoteStream;
+    const miniSrc = isSelfPrimary ? remoteStream : localVisualStream;
+    const primaryIsRemote = !isSelfPrimary;
+    const miniIsRemote = isSelfPrimary;
+
+    if (primaryEl) {
+      if (primaryEl.srcObject !== (primarySrc || null)) {
+        primaryEl.srcObject = primarySrc || null;
+      }
+      primaryEl.muted = !primaryIsRemote;
+      if (primaryIsRemote) {
+        primaryEl.volume = 1;
+        remoteVideo.current = primaryEl;
+        if (
+          selectedOutputIdRef.current &&
+          typeof primaryEl.setSinkId === "function"
+        ) {
+          primaryEl.setSinkId(selectedOutputIdRef.current).catch(() => {});
+        }
+      } else {
+        localVideo.current = primaryEl;
+      }
+      if (primarySrc) primaryEl.play?.().catch(() => {});
+    }
+
+    if (miniEl) {
+      if (miniEl.srcObject !== (miniSrc || null)) {
+        miniEl.srcObject = miniSrc || null;
+      }
+      miniEl.muted = !miniIsRemote;
+      if (miniIsRemote) {
+        miniEl.volume = 1;
+        remoteVideo.current = miniEl;
+        if (
+          selectedOutputIdRef.current &&
+          typeof miniEl.setSinkId === "function"
+        ) {
+          miniEl.setSinkId(selectedOutputIdRef.current).catch(() => {});
+        }
+      } else {
+        localVideo.current = miniEl;
+      }
+      if (miniSrc) miniEl.play?.().catch(() => {});
+    }
+  }, [
+    isSelfPrimary,
+    stream,
+    remoteStream,
+    minimized,
+    call?.type,
+    call?.status,
+    screenSharing,
+    isRemoteScreenSharing,
+    remoteScreenHeuristic,
+    remotePeers.length,
+    selectedOutputId,
+  ]);
+  async function handleFlipCamera() {
     const streamNow = local.current;
     if (!streamNow || switchingCamera.current) return;
     switchingCamera.current = true;
     setSwitching(true);
-    let stoppedTrack = false;
+
     const oldTrack = streamNow.getVideoTracks()[0];
     const previousDeviceId = oldTrack?.getSettings?.().deviceId;
     const wasEnabled = oldTrack ? oldTrack.enabled : camera;
-    const videoSender = pc.current
-      ?.getSenders()
-      .find((sender) => sender.track?.kind === "video" || sender.track === oldTrack);
+    const prevMode =
+      oldTrack?.getSettings?.().facingMode === "environment"
+        ? "environment"
+        : oldTrack?.getSettings?.().facingMode === "user"
+          ? "user"
+          : facingModeRef.current || "user";
+    const nextMode = prevMode === "user" ? "environment" : "user";
+    facingModeRef.current = nextMode;
 
+    // Collect every active RTCPeerConnection (1:1 + group mesh)
+    const activeConns = new Set(peersRef.current.values());
+    if (pc.current) activeConns.add(pc.current);
+
+    let stoppedTrack = false;
     try {
-      const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
-        (device) => device.kind === "videoinput",
-      );
-      if (devices.length < 2) return;
-
-      const currentFacing =
-        oldTrack?.getSettings?.().facingMode || facingModeRef.current || "user";
-      const targetFacing =
-        currentFacing === "environment" ? "user" : "environment";
-      const currentIndex = devices.findIndex(
-        (device) => device.deviceId === previousDeviceId,
+      const devices = navigator.mediaDevices?.enumerateDevices
+        ? (await navigator.mediaDevices.enumerateDevices()).filter(
+            (d) => d.kind === "videoinput",
+          )
+        : [];
+      const currentIdx = devices.findIndex(
+        (d) => d.deviceId === previousDeviceId,
       );
       const otherDevices = [];
-      const start = currentIndex >= 0 ? currentIndex + 1 : 0;
-      for (let i = 0; i < devices.length; i += 1) {
-        const candidate = devices[(start + i) % devices.length];
-        if (candidate?.deviceId && candidate.deviceId !== previousDeviceId) {
-          otherDevices.push(candidate);
+      if (devices.length > 1) {
+        const start = currentIdx >= 0 ? currentIdx + 1 : 0;
+        for (let i = 0; i < devices.length; i += 1) {
+          const cand = devices[(start + i) % devices.length];
+          if (cand?.deviceId && cand.deviceId !== previousDeviceId) {
+            otherDevices.push(cand);
+          }
         }
       }
 
-      // Stop the active video track first because mobile/single-ISP hardware rejects opening
-      // a second camera stream with NotReadableError ("Could not start video source").
+      // Release current camera first so mobile hardware doesn't reject with NotReadableError
       if (oldTrack) {
         streamNow.removeTrack(oldTrack);
         oldTrack.stop();
@@ -919,27 +2006,30 @@ export function CallsProvider({ children }) {
       }
 
       const attempts = [
-        { constraint: { facingMode: { exact: targetFacing } }, facing: targetFacing },
-        ...otherDevices.map((device) => ({
-          constraint: { deviceId: { exact: device.deviceId } },
-          facing: null,
+        { constraint: { facingMode: { exact: nextMode } }, facing: nextMode },
+        ...otherDevices.map((d) => ({
+          constraint: { deviceId: { exact: d.deviceId } },
+          facing: nextMode,
         })),
+        { constraint: { facingMode: { ideal: nextMode } }, facing: nextMode },
       ];
 
       let fresh = null;
-      let usedFacing = null;
+      let usedFacing = nextMode;
       let lastError = null;
       for (const attempt of attempts) {
         try {
-          const candidateStream = await acquireMedia({ video: attempt.constraint });
-          const candidateId = candidateStream
-            .getVideoTracks()[0]
-            ?.getSettings?.().deviceId;
+          const candidateStream = await navigator.mediaDevices.getUserMedia({
+            video: attempt.constraint,
+          });
+          const candTrack = candidateStream.getVideoTracks()[0];
+          const candId = candTrack?.getSettings?.().deviceId;
           if (
+            otherDevices.length > 0 &&
             previousDeviceId &&
-            candidateId &&
-            candidateId === previousDeviceId &&
-            otherDevices.length > 0
+            candId &&
+            candId === previousDeviceId &&
+            attempt !== attempts[attempts.length - 1]
           ) {
             candidateStream.getTracks().forEach((t) => t.stop());
             continue;
@@ -952,25 +2042,37 @@ export function CallsProvider({ children }) {
         }
       }
 
-      if (!fresh) throw lastError || new Error("Could not switch camera.");
+      if (!fresh) {
+        throw lastError || new Error("Could not switch camera.");
+      }
       if (local.current !== streamNow || !current.current) {
         fresh.getTracks().forEach((t) => t.stop());
         return;
       }
 
-      const next = fresh.getVideoTracks()[0];
-      next.enabled = wasEnabled;
-      const detectedFacing = next.getSettings?.().facingMode;
-      if (detectedFacing === "user" || detectedFacing === "environment") {
-        facingModeRef.current = detectedFacing;
-      } else if (usedFacing) {
-        facingModeRef.current = usedFacing;
-      }
+      const newVideoTrack = fresh.getVideoTracks()[0];
+      newVideoTrack.enabled = wasEnabled;
+      const reportedFacing = newVideoTrack.getSettings?.().facingMode;
+      const finalFacing =
+        reportedFacing === "user" || reportedFacing === "environment"
+          ? reportedFacing
+          : usedFacing;
+      facingModeRef.current = finalFacing;
+      setFacingMode(finalFacing);
 
-      if (videoSender) await videoSender.replaceTrack(next);
-      streamNow.addTrack(next);
+      streamNow.addTrack(newVideoTrack);
+      for (const conn of activeConns) {
+        try {
+          const videoSender = conn
+            .getSenders()
+            .find((s) => s.track?.kind === "video" || s.track === oldTrack);
+          if (videoSender) await videoSender.replaceTrack(newVideoTrack);
+        } catch {}
+      }
       setStream(new MediaStream(streamNow.getTracks()));
     } catch (err) {
+      facingModeRef.current = prevMode;
+      setFacingMode(prevMode);
       if (
         stoppedTrack &&
         local.current === streamNow &&
@@ -981,13 +2083,20 @@ export function CallsProvider({ children }) {
           const fallback = await acquireMedia({
             video: previousDeviceId
               ? { deviceId: { exact: previousDeviceId } }
-              : { facingMode: "user" },
+              : { facingMode: prevMode },
           }).catch(() => acquireMedia({ video: true }));
           const restoredTrack = fallback?.getVideoTracks()[0];
           if (restoredTrack && local.current === streamNow && current.current) {
             restoredTrack.enabled = wasEnabled;
-            await videoSender?.replaceTrack(restoredTrack);
             streamNow.addTrack(restoredTrack);
+            for (const conn of activeConns) {
+              try {
+                const videoSender = conn
+                  .getSenders()
+                  .find((s) => s.track?.kind === "video" || !s.track);
+                if (videoSender) await videoSender.replaceTrack(restoredTrack);
+              } catch {}
+            }
             setStream(new MediaStream(streamNow.getTracks()));
           } else {
             fallback?.getTracks().forEach((t) => t.stop());
@@ -1000,6 +2109,7 @@ export function CallsProvider({ children }) {
       setSwitching(false);
     }
   }
+  const switchCamera = handleFlipCamera;
   const clock = `${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, "0")}`;
   const statusText = call?.otherDevice
     ? `Accepted on another device · Ongoing · ${clock}`
@@ -1012,6 +2122,107 @@ export function CallsProvider({ children }) {
           : call?.recipientReachable !== false
             ? "Ringing…"
             : "Waiting for contact to connect…";
+  function getSelfPipCornerCoords(corner, width, height) {
+    const marginX = 14;
+    const topSafe = 78;
+    const bottomSafe = 104;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left =
+      corner === "top-left" || corner === "bottom-left"
+        ? marginX
+        : Math.max(marginX, vw - width - marginX);
+    const top =
+      corner === "top-left" || corner === "top-right"
+        ? topSafe
+        : Math.max(topSafe, vh - height - bottomSafe);
+    return { x: left, y: top };
+  }
+  function snapSelfPipToNearestCorner() {
+    const node = selfPipRef.current;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const isLeft = cx < window.innerWidth / 2;
+    const isTop = cy < window.innerHeight / 2;
+    const nextCorner = isTop
+      ? isLeft
+        ? "top-left"
+        : "top-right"
+      : isLeft
+        ? "bottom-left"
+        : "bottom-right";
+    setSelfPipCorner(nextCorner);
+    setSelfPipPos(getSelfPipCornerCoords(nextCorner, rect.width, rect.height));
+  }
+  function startSelfPipDrag(event) {
+    if (event.button > 0) return;
+    if (event.target.closest("button, a, input, select")) return;
+    event.stopPropagation();
+    const node = selfPipRef.current;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    selfPipDidDragRef.current = false;
+    selfPipDraggingRef.current = true;
+    selfPipDragRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    const onMove = (moveEvent) => {
+      if (!selfPipDragRef.current) return;
+      if (
+        Math.hypot(
+          moveEvent.clientX - selfPipDragRef.current.startX,
+          moveEvent.clientY - selfPipDragRef.current.startY,
+        ) > 5
+      ) {
+        selfPipDidDragRef.current = true;
+      }
+      const maxX = Math.max(
+        8,
+        window.innerWidth - selfPipDragRef.current.width - 8,
+      );
+      const maxY = Math.max(
+        68,
+        window.innerHeight - selfPipDragRef.current.height - 96,
+      );
+      setSelfPipPos({
+        x: Math.min(
+          Math.max(8, moveEvent.clientX - selfPipDragRef.current.offsetX),
+          maxX,
+        ),
+        y: Math.min(
+          Math.max(68, moveEvent.clientY - selfPipDragRef.current.offsetY),
+          maxY,
+        ),
+      });
+    };
+    const onUp = () => {
+      selfPipDragRef.current = null;
+      selfPipDraggingRef.current = false;
+      snapSelfPipToNearestCorner();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+  const attachLocalVideo = (videoEl) => {
+    localVideo.current = videoEl;
+    if (videoEl && stream && videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+    }
+    if (videoEl && stream) {
+      videoEl.play?.().catch(() => {});
+    }
+  };
   function getCornerCoords(corner, width, height) {
     const marginX = 14;
     const topSafe = 14;
@@ -1207,18 +2418,66 @@ export function CallsProvider({ children }) {
   const isVideoAnswered =
     Boolean(call) &&
     !call.otherDevice &&
-    call.type === "video" &&
-    call.status === "answered";
+    call.status === "answered" &&
+    (call.type === "video" ||
+      screenSharing ||
+      isRemoteScreenSharing ||
+      remoteScreenHeuristic);
   const attachRemoteVideo = (videoEl) => {
     remoteVideo.current = videoEl;
     if (videoEl && remoteStream && videoEl.srcObject !== remoteStream) {
       videoEl.srcObject = remoteStream;
     }
+    if (
+      videoEl &&
+      videoEl.dataset?.kitKeepMuted !== "true" &&
+      selectedOutputIdRef.current &&
+      typeof videoEl.setSinkId === "function"
+    ) {
+      videoEl.setSinkId(selectedOutputIdRef.current).catch(() => {});
+    }
     if (videoEl && remoteStream) {
+      if (videoEl.dataset?.kitKeepMuted !== "true") {
+        videoEl.muted = false;
+        videoEl.volume = 1;
+      }
       videoEl.play?.().catch(() => {});
     }
   };
-  const showVoicePipPill = Boolean(call) && minimized && !isVideoAnswered;
+  const attachRemoteAudio = (audioEl) => {
+    remoteAudioRef.current = audioEl;
+    remoteVideo.current = audioEl;
+    if (audioEl && remoteStream && audioEl.srcObject !== remoteStream) {
+      audioEl.srcObject = remoteStream;
+    }
+    if (audioEl) {
+      audioEl.muted = false;
+      audioEl.volume = 1;
+      if (
+        selectedOutputIdRef.current &&
+        typeof audioEl.setSinkId === "function"
+      ) {
+        audioEl.setSinkId(selectedOutputIdRef.current).catch(() => {});
+      }
+    }
+    if (audioEl && remoteStream) {
+      audioEl.play?.().catch(() => {});
+    }
+  };
+  const dedupedOutputs = deduplicateAudioOutputs(audioOutputs, BT_DEVICE_RE);
+  const btOutputs = dedupedOutputs.filter((d) => d.isBluetooth);
+  const isBtActive =
+    audioRoute !== "earpiece" && audioRoute !== "speaker";
+  const hasMultipleOutputs = btOutputs.length > 0 || dedupedOutputs.length > 2;
+  const extraOutputs = btOutputs.length
+    ? btOutputs
+    : dedupedOutputs.filter(
+        (d) =>
+          d.deviceId !== "default" &&
+          d.deviceId !== "communications" &&
+          !/speaker|earpiece|handset/i.test(d.displayLabel || ""),
+      );
+
   const hasRemoteVideoTrack = (() => {
     void remoteTrackTick;
     return Boolean(
@@ -1227,9 +2486,147 @@ export function CallsProvider({ children }) {
         .some((track) => track.readyState === "live" && track.enabled),
     );
   })();
+  const isRemoteVideoScreen = isRemoteScreenSharing || remoteScreenHeuristic;
+  const selfMiniCardW = viewport.w >= 768 ? 132 : 104;
+  const selfMiniCardH = viewport.w >= 768 ? 184 : 146;
+  const pipCardW = viewport.w >= 768 ? 156 : 124;
+  const pipCardH = viewport.w >= 768 ? 216 : 172;
+  const selfMiniDefaultX = Math.max(
+    12,
+    viewport.w - selfMiniCardW - (viewport.w >= 768 ? 22 : 14),
+  );
+  const selfMiniDefaultY = Math.max(
+    12,
+    viewport.h - selfMiniCardH - (viewport.w >= 768 ? 108 : 104),
+  );
+  const pipDefaultX = Math.max(12, viewport.w - pipCardW - 14);
+  const pipDefaultY = 14;
+  const localHasVideo = screenSharing
+    ? Boolean(
+        screenStreamRef.current
+          ?.getVideoTracks?.()
+          .some((t) => t.readyState === "live"),
+      )
+    : camera &&
+      Boolean(
+        stream
+          ?.getVideoTracks?.()
+          .some((t) => t.readyState === "live" && t.enabled),
+      );
+  const primaryShowsRemote = !isSelfPrimary;
+  const primaryHasVideo = primaryShowsRemote
+    ? hasRemoteVideoTrack
+    : localHasVideo;
+  const primaryIsScreen = primaryShowsRemote
+    ? isRemoteVideoScreen
+    : screenSharing;
+  const primaryMirror =
+    !primaryShowsRemote && !screenSharing && facingMode !== "environment";
+  const miniShowsRemote = isSelfPrimary;
+  const miniHasVideo = miniShowsRemote ? hasRemoteVideoTrack : localHasVideo;
+  const miniIsScreen = miniShowsRemote ? isRemoteVideoScreen : screenSharing;
+  const miniMirror =
+    !miniShowsRemote && !screenSharing && facingMode !== "environment";
+
+  const showVoicePipPill = Boolean(call) && minimized && !isVideoAnswered;
+  const effectiveVideoControlsVisible =
+    videoControlsVisible ||
+    audioMenuOpen ||
+    addOpen ||
+    screenSharing ||
+    remotePeers.length >= 2 ||
+    !primaryHasVideo;
+  const renderAudioPopover = () => (
+    <AnimatePresence>
+      {audioMenuOpen && (
+        <motion.div
+          className="vc-audio-popover"
+          role="menu"
+          aria-label="Audio output"
+          initial={{ opacity: 0, y: 8, scale: 0.94 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 6, scale: 0.94 }}
+          transition={{
+            type: "spring",
+            stiffness: 440,
+            damping: 30,
+          }}
+        >
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={audioRoute === "earpiece"}
+            className={audioRoute === "earpiece" ? "is-selected" : ""}
+            onClick={() => applyAudioRoute("earpiece")}
+          >
+            <Smartphone size={16} />
+            <span>Phone</span>
+            {audioRoute === "earpiece" && (
+              <Check size={15} className="vc-audio-check" />
+            )}
+          </button>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={audioRoute === "speaker"}
+            className={audioRoute === "speaker" ? "is-selected" : ""}
+            onClick={() => applyAudioRoute("speaker")}
+          >
+            <Volume2 size={16} />
+            <span>Speaker</span>
+            {audioRoute === "speaker" && (
+              <Check size={15} className="vc-audio-check" />
+            )}
+          </button>
+          {extraOutputs.map((device, idx) => {
+            const label =
+              device.displayLabel ||
+              normalizeAudioLabel(device.label) ||
+              `Bluetooth device ${idx + 1}`;
+            const selected = audioRoute === device.deviceId;
+            return (
+              <button
+                key={device.deviceId || label}
+                type="button"
+                role="menuitemradio"
+                aria-checked={selected}
+                className={selected ? "is-selected" : ""}
+                title={label}
+                onClick={() => applyAudioRoute(device.deviceId, label)}
+              >
+                <Bluetooth size={16} />
+                <span>{label}</span>
+                {selected && (
+                  <Check size={15} className="vc-audio-check" />
+                )}
+              </button>
+            );
+          })}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+  const filteredAddContacts = addContacts.filter((row) => {
+    const q = addQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      row.user?.name?.toLowerCase().includes(q) ||
+      row.user?.username?.toLowerCase().includes(q)
+    );
+  });
 
   return (
     <Context.Provider value={{ start }}>
+      <div
+        ref={dragBoundsRef}
+        aria-hidden="true"
+        style={{
+          position: "fixed",
+          inset: 12,
+          pointerEvents: "none",
+          zIndex: 950,
+        }}
+      />
       <AnimatePresence>
         {showVoicePipPill && (
           <motion.div
@@ -1346,7 +2743,11 @@ export function CallsProvider({ children }) {
               )}
             </div>
             {!call.otherDevice && (
-              <audio ref={remoteVideo} autoPlay muted={!speakerOn} />
+              <audio
+                ref={attachRemoteAudio}
+                autoPlay
+                data-kit-remote-media="true"
+              />
             )}
           </motion.div>
         )}
@@ -1357,31 +2758,52 @@ export function CallsProvider({ children }) {
         <motion.div
           key={isVideoAnswered ? "video-call-shell" : "call-voice-shell"}
           ref={dockRef}
-          onPointerDown={startDockDrag}
-          onClick={() => {
-            if (minimized && !pipDidDragRef.current) setMinimized(false);
+          drag={minimized}
+          dragConstraints={minimized ? dragBoundsRef : undefined}
+          dragElastic={0}
+          dragMomentum={false}
+          whileDrag={
+            minimized ? { scale: 1.04, cursor: "grabbing" } : undefined
+          }
+          onPointerDown={(event) => {
+            if (!minimized) return;
+            pipPointerStartRef.current = {
+              x: event.clientX,
+              y: event.clientY,
+            };
+          }}
+          onClick={(event) => {
+            if (!minimized) return;
+            const start = pipPointerStartRef.current;
+            pipPointerStartRef.current = null;
+            if (
+              start &&
+              Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 8
+            ) {
+              return;
+            }
+            setMinimized(false);
           }}
           initial={minimized ? { opacity: 0, scale: 0.85 } : false}
           animate={
             minimized
-              ? {
-                  opacity: 1,
-                  scale: 1,
-                  ...(dockPos ? { left: dockPos.x, top: dockPos.y } : {}),
-                }
-              : { opacity: 1, scale: 1 }
+              ? { opacity: 1, scale: 1 }
+              : { opacity: 1, scale: 1, x: 0, y: 0 }
           }
           exit={{ opacity: 0, scale: 0.85 }}
-          transition={
-            pipDraggingRef.current
-              ? { duration: 0 }
-              : { type: "spring", stiffness: 360, damping: 32 }
-          }
+          transition={{ type: "spring", stiffness: 360, damping: 32 }}
           style={
-            minimized && dockPos
+            minimized
               ? {
-                  right: "auto",
-                  bottom: "auto",
+                  position: "fixed",
+                  right: 14,
+                  bottom: 108,
+                  left: "auto",
+                  top: "auto",
+                  zIndex: 960,
+                  touchAction: "none",
+                  cursor: "grab",
+                  pointerEvents: "auto",
                 }
               : undefined
           }
@@ -1398,9 +2820,18 @@ export function CallsProvider({ children }) {
                   autoPlay
                   playsInline
                   muted
-                  style={{ opacity: hasRemoteVideoTrack ? 1 : 0 }}
+                  data-kit-keep-muted="true"
+                  className={isRemoteVideoScreen ? "is-screen-share" : ""}
+                  style={{
+                    opacity: hasRemoteVideoTrack ? 1 : 0,
+                    objectFit: isRemoteVideoScreen ? "contain" : "cover",
+                  }}
                 />
-                <audio ref={pipAudioRef} autoPlay muted={!speakerOn} />
+                <audio
+                  ref={pipAudioRef}
+                  autoPlay
+                  data-kit-remote-media="true"
+                />
                 {!hasRemoteVideoTrack && (
                   <div className="pip-avatar-fallback">
                     <span className="pip-avatar-ring">
@@ -1450,160 +2881,409 @@ export function CallsProvider({ children }) {
               </div>
             </>
           ) : isVideoAnswered ? (
-            <>
-              <div className="call-header">
-                <div className="call-heading">
-                  <strong>{`Kit · ${call.type} call`}</strong>
-                  <span role="status">{statusText}</span>
-                </div>
-                <button
-                  className="call-minimize"
-                  type="button"
-                  onClick={backToChats}
-                  aria-label="Minimize call and return to chats"
-                  title="Back to chats"
-                >
-                  <MessageCircle size={20} />
-                  <span>Back to chats</span>
-                </button>
-              </div>
-              <div className="video-frame">
-                <video ref={attachRemoteVideo} autoPlay playsInline />
-                <video
-                  ref={localVideo}
-                  className="local-video"
-                  muted
-                  autoPlay
-                  playsInline
-                />
-              </div>
-              <div className="call-controls">
-                  <button
-                    className="call-button"
-                    onClick={toggleMute}
-                    aria-label={muted ? "Unmute" : "Mute"}
+            <div
+              className="vid-shell"
+              onClick={() => {
+                if (remotePeers.length < 2 && !audioMenuOpen && !addOpen) {
+                  setVideoControlsVisible((prev) => !prev);
+                }
+              }}
+              onPointerMove={(event) => {
+                if (event.pointerType === "mouse" && !videoControlsVisible) {
+                  setVideoControlsVisible(true);
+                }
+              }}
+            >
+              {/* Edge-to-Edge Remote Video Stage */}
+              <div
+                className={`vid-stage ${remotePeers.length >= 2 ? "is-group" : ""}`}
+              >
+                {remotePeers.length >= 2 ? (
+                  <div
+                    className={`vc-group-stage ${screenSharing ? "has-spotlight" : remotePeers.length + 1 >= 5 ? "is-many" : "is-quad"}`}
                   >
-                    {muted ? <MicOff /> : <Mic />}
-                  </button>
-                  <button
-                    className="call-button"
-                    onClick={toggleCamera}
-                    aria-label="Toggle camera"
-                  >
-                    {camera ? <Camera /> : <CameraOff />}
-                  </button>
-                  <button
-                    className="call-button"
-                    onClick={switchCamera}
-                    disabled={switching}
-                    aria-label="Switch camera"
-                  >
-                    <SwitchCamera />
-                  </button>
-                  <button
-                    className="call-button"
-                    onClick={() =>
-                      remoteVideo.current
-                        ?.requestFullscreen?.()
-                        .catch(showError)
-                    }
-                    aria-label="Fullscreen"
-                  >
-                    <Maximize />
-                  </button>
-                  {(document.pictureInPictureEnabled ||
-                    typeof HTMLVideoElement?.prototype
-                      ?.webkitSetPresentationMode === "function") && (
-                    <button
-                      className="call-button"
-                      aria-label="Picture in picture"
-                      onClick={() =>
-                        enterSystemPip().then((ok) => {
-                          if (!ok)
-                            showError(
-                              new Error(
-                                "Picture-in-picture is unavailable on this browser.",
-                              ),
-                            );
-                        })
+                    {screenSharing ? (
+                      <>
+                        <div className="vc-spotlight-pane">
+                          <ParticipantTile
+                            person={user}
+                            stream={screenStreamRef.current}
+                            isSelf
+                            isMuted={muted}
+                            isScreenSpotlight
+                          />
+                        </div>
+                        <div className="vc-spotlight-strip">
+                          <ParticipantTile
+                            person={user}
+                            stream={stream}
+                            isSelf
+                            isMuted={muted}
+                          />
+                          {remotePeers.map((entry) => (
+                            <ParticipantTile
+                              key={entry.id}
+                              person={entry.person}
+                              stream={entry.stream}
+                              audioOutputId={selectedOutputId}
+                              onMediaRef={(el) => {
+                                if (el) remoteAudioRefs.current[entry.id] = el;
+                                else delete remoteAudioRefs.current[entry.id];
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <ParticipantTile
+                          person={user}
+                          stream={stream}
+                          isSelf
+                          isMuted={muted}
+                        />
+                        {remotePeers.map((entry) => (
+                          <ParticipantTile
+                            key={entry.id}
+                            person={entry.person}
+                            stream={entry.stream}
+                            audioOutputId={selectedOutputId}
+                            onMediaRef={(el) => {
+                              if (el) remoteAudioRefs.current[entry.id] = el;
+                              else delete remoteAudioRefs.current[entry.id];
+                            }}
+                          />
+                        ))}
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <video
+                      ref={primaryVideoRef}
+                      className={`vid-remote-video ${primaryIsScreen ? "is-screen-share" : ""} ${primaryMirror ? "is-mirrored" : ""}`}
+                      autoPlay
+                      playsInline
+                      muted={isSelfPrimary}
+                      data-kit-remote-media={
+                        !isSelfPrimary ? "true" : undefined
                       }
-                    >
-                      <PictureInPicture2 />
-                    </button>
-                  )}
-                  <button
-                    className="call-button decline"
-                    onClick={() => end(false)}
-                    aria-label="End call"
-                  >
-                    <PhoneOff />
-                  </button>
-                </div>
-            </>
-          ) : (
-            /* Redesigned Full-Screen Voice / Ringing Call UI */
-            <div className="vc-shell">
-              {/* Layer 1: Deep Ambient Lighting */}
-              <div className="vc-ambient-glows" aria-hidden="true">
-                <span className="vc-glow vc-glow-top" />
-                <span className="vc-glow vc-glow-bottom" />
+                      style={{ opacity: primaryHasVideo ? 1 : 0 }}
+                    />
+                    {!primaryHasVideo && (
+                      <div className="vid-remote-fallback">
+                        <div className="vc-ambient-glows" aria-hidden="true">
+                          <span className="vc-aura-blob vc-aura-lav" />
+                          <span className="vc-aura-blob vc-aura-cream" />
+                        </div>
+                        <span className="vc-avatar-ring">
+                          <Avatar
+                            person={primaryShowsRemote ? call.peer : user}
+                            size={118}
+                          />
+                        </span>
+                        <span className="vid-fallback-label">
+                          {primaryShowsRemote
+                            ? "Camera is off"
+                            : "Your camera is off"}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
-              {/* Layer 2: Micro-Pattern Doodle Watermark */}
-              <div className="vc-doodle-layer" aria-hidden="true" />
+              {/* Top & Bottom Dark Gradient Scrims */}
+              <div
+                className={`vid-scrim-top ${effectiveVideoControlsVisible ? "" : "is-hidden"}`}
+                aria-hidden="true"
+              />
+              <div
+                className={`vid-scrim-bottom ${effectiveVideoControlsVisible ? "" : "is-hidden"}`}
+                aria-hidden="true"
+              />
 
-              {/* Layer 4: Soft Floating Micro-Particles */}
-              <div className="vc-particles" aria-hidden="true">
-                {[
-                  ["12%", "18%", 4, 0, 9.5],
-                  ["84%", "16%", 3, 1.2, 11],
-                  ["22%", "42%", 3, 0.6, 10.2],
-                  ["76%", "38%", 5, 2.1, 12],
-                  ["10%", "68%", 4, 1.4, 9.8],
-                  ["88%", "64%", 3, 0.3, 10.6],
-                  ["32%", "26%", 3, 2.8, 11.4],
-                  ["68%", "24%", 4, 1.8, 10],
-                  ["18%", "82%", 3, 0.9, 12.2],
-                  ["80%", "78%", 4, 2.4, 9.4],
-                ].map(([left, top, size, delay, dur], idx) => (
-                  <motion.span
-                    key={idx}
-                    className={`vc-particle ${idx % 2 ? "is-lav" : "is-cream"}`}
-                    style={{ left, top, width: size, height: size }}
-                    animate={{
-                      y: [0, -18, 0],
-                      x: [0, idx % 2 ? 8 : -8, 0],
-                      opacity: [0.06, 0.16, 0.06],
-                    }}
-                    transition={{
-                      duration: dur,
-                      delay,
-                      repeat: Infinity,
-                      ease: "easeInOut",
-                    }}
-                  />
-                ))}
-              </div>
-
-              {/* Layer 3: Subtle static + breathing orbital base rings */}
-              <div className="vc-orbit-bg" aria-hidden="true">
-                <span className="vc-orbit ring-a" />
-                <span className="vc-orbit ring-b" />
-                <span className="vc-orbit ring-c" />
-                <span className="vc-orbit ring-d" />
-              </div>
-
-              {/* Minimal Top Header */}
-              <header className="vc-topbar">
-                <button
+              {/* Minimal Floating Top Bar */}
+              <motion.header
+                className="vid-topbar"
+                animate={{
+                  opacity: effectiveVideoControlsVisible ? 1 : 0,
+                  y: effectiveVideoControlsVisible ? 0 : -18,
+                }}
+                transition={{ duration: 0.22, ease: "easeOut" }}
+                style={{
+                  pointerEvents: effectiveVideoControlsVisible ? "auto" : "none",
+                }}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <motion.button
                   type="button"
-                  className={isIncomingRinging ? "vc-top-btn is-compact" : "vc-top-btn"}
+                  whileTap={{ scale: 0.92 }}
+                  className="vid-glass-btn"
                   onClick={backToChats}
                   aria-label="Minimize call"
                   title="Minimize"
                 >
-                  <Minimize2 size={17} />
-                </button>
+                  <Minimize2 size={18} />
+                </motion.button>
+
+                <div className="vid-identity-pill">
+                  <strong>{call.peer?.name || "Your contact"}</strong>
+                  <span role="status" className="vid-status-row">
+                    <i
+                      className={`vid-live-dot ${connection === "connected" ? "is-live" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span className="vid-timer-text">{statusText}</span>
+                    <span
+                      className={`vc-signal-dot ${canSignal ? "is-ok" : "is-warn"}`}
+                      title={canSignal ? "Connected" : "Reconnecting"}
+                    >
+                      {canSignal ? <Wifi size={11} /> : <WifiOff size={11} />}
+                    </span>
+                  </span>
+                </div>
+
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.92 }}
+                  className="vid-glass-btn"
+                  onClick={openAddSheet}
+                  aria-label="Add person to call"
+                  title="Add person"
+                >
+                  <UserPlus size={18} />
+                </motion.button>
+              </motion.header>
+
+              {/* Screen Sharing Floating Banner */}
+              <AnimatePresence>
+                {screenSharing && (
+                  <motion.div
+                    className="vc-screen-share-pill vid-share-banner"
+                    role="status"
+                    initial={{ opacity: 0, y: -12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -12 }}
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    <MonitorUp size={14} />
+                    <span>You are sharing your screen</span>
+                    <button
+                      type="button"
+                      onClick={() => stopScreenShare()}
+                    >
+                      Stop
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Sleek Draggable Mini-Preview Card (Self ↔ Remote swap on tap) */}
+              {remotePeers.length < 2 && (
+                <motion.div
+                  ref={selfPipRef}
+                  className="vid-self-pip"
+                  drag
+                  dragConstraints={dragBoundsRef}
+                  dragElastic={0}
+                  dragMomentum={false}
+                  whileDrag={{ scale: 1.04, cursor: "grabbing" }}
+                  onPointerDown={(event) => {
+                    event.stopPropagation();
+                    miniPointerStartRef.current = {
+                      x: event.clientX,
+                      y: event.clientY,
+                    };
+                  }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const start = miniPointerStartRef.current;
+                    miniPointerStartRef.current = null;
+                    if (
+                      start &&
+                      Math.hypot(
+                        event.clientX - start.x,
+                        event.clientY - start.y,
+                      ) >= 8
+                    ) {
+                      return;
+                    }
+                    setIsSelfPrimary((prev) => !prev);
+                  }}
+                  style={{
+                    position: "fixed",
+                    right: 14,
+                    bottom: 108,
+                    left: "auto",
+                    top: "auto",
+                    zIndex: 960,
+                    touchAction: "none",
+                    cursor: "grab",
+                    pointerEvents: "auto",
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  aria-label="Swap main video and mini preview"
+                  title="Tap to swap view"
+                >
+                  <video
+                    ref={miniVideoRef}
+                    className={`vid-self-video ${miniIsScreen ? "is-screen-share" : miniMirror ? "is-front" : "is-rear"}`}
+                    muted={!miniShowsRemote}
+                    autoPlay
+                    playsInline
+                    data-kit-remote-media={miniShowsRemote ? "true" : undefined}
+                    style={{
+                      opacity: miniHasVideo ? 1 : 0,
+                      pointerEvents: "none",
+                      userSelect: "none",
+                      WebkitUserDrag: "none",
+                    }}
+                  />
+                  {!miniHasVideo && (
+                    <div className="vid-self-fallback">
+                      <Avatar
+                        person={miniShowsRemote ? call.peer : user}
+                        size={44}
+                      />
+                    </div>
+                  )}
+                  {!miniShowsRemote && !screenSharing && !miniIsScreen && camera && (
+                    <button
+                      type="button"
+                      className="vid-self-flip"
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleFlipCamera();
+                      }}
+                      disabled={switching}
+                      aria-label="Flip camera"
+                      title="Flip camera"
+                    >
+                      <SwitchCamera size={14} />
+                    </button>
+                  )}
+                </motion.div>
+              )}
+
+              {/* Refined Single-Row Frosted Glass Control Capsule */}
+              <motion.div
+                className="vid-dock-wrap"
+                animate={{
+                  opacity: effectiveVideoControlsVisible ? 1 : 0,
+                  y: effectiveVideoControlsVisible ? 0 : 22,
+                }}
+                transition={{ duration: 0.22, ease: "easeOut" }}
+                style={{
+                  pointerEvents: effectiveVideoControlsVisible ? "auto" : "none",
+                }}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="vid-dock">
+                  <div className="vc-audio-anchor" ref={audioMenuRef}>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.92 }}
+                      className={`vid-ctrl-btn ${isBtActive ? "is-active-lav" : audioRoute === "speaker" ? "is-active-cream" : ""}`}
+                      onClick={handleSpeakerClick}
+                      aria-label={
+                        hasMultipleOutputs
+                          ? "Choose audio output"
+                          : audioRoute === "speaker"
+                            ? "Switch to earpiece"
+                            : "Turn on speaker"
+                      }
+                      aria-expanded={
+                        hasMultipleOutputs ? audioMenuOpen : undefined
+                      }
+                      title={isBtActive ? "Bluetooth" : "Audio output"}
+                    >
+                      {isBtActive ? (
+                        <Bluetooth size={20} />
+                      ) : audioRoute === "speaker" ? (
+                        <Volume2 size={20} />
+                      ) : (
+                        <Volume1 size={20} />
+                      )}
+                    </motion.button>
+                    {renderAudioPopover()}
+                  </div>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.92 }}
+                    className={`vid-ctrl-btn ${!camera ? "is-active-cream" : ""}`}
+                    onClick={toggleCamera}
+                    aria-label={camera ? "Turn camera off" : "Turn camera on"}
+                    title={camera ? "Camera off" : "Camera on"}
+                  >
+                    {camera ? <Camera size={20} /> : <CameraOff size={20} />}
+                  </motion.button>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.92 }}
+                    className={`vid-ctrl-btn ${muted ? "is-active-lav" : ""}`}
+                    onClick={toggleMute}
+                    aria-label={muted ? "Unmute" : "Mute"}
+                    title={muted ? "Unmute" : "Mute"}
+                  >
+                    {muted ? <MicOff size={20} /> : <Mic size={20} />}
+                  </motion.button>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.92 }}
+                    className={`vid-ctrl-btn ${screenSharing ? "is-active-cream" : ""}`}
+                    onClick={toggleScreenShare}
+                    aria-label={
+                      screenSharing ? "Stop sharing screen" : "Share screen"
+                    }
+                    title={screenSharing ? "Stop sharing" : "Share screen"}
+                  >
+                    <MonitorUp size={20} />
+                  </motion.button>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.92 }}
+                    className="vid-ctrl-btn is-end"
+                    onClick={() => end(false)}
+                    aria-label="End call"
+                    title="End call"
+                  >
+                    <PhoneOff size={20} />
+                  </motion.button>
+                </div>
+              </motion.div>
+            </div>
+          ) : (
+            /* Redesigned Full-Screen Voice / Ringing Call UI */
+            <div className="vc-shell">
+              {/* Layer 1: Deep Obsidian + Breathing Radial Aura Blobs */}
+              <div className="vc-ambient-glows" aria-hidden="true">
+                <span className="vc-aura-blob vc-aura-lav" />
+                <span className="vc-aura-blob vc-aura-cream" />
+              </div>
+
+              {/* Layer 2: Ultra-Subtle Dot / Grain Texture */}
+              <div className="vc-grain-layer" aria-hidden="true" />
+
+              {/* Top Floating Header Bar (WhatsApp Style) */}
+              <header className="vc-topbar">
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.92 }}
+                  className="vc-top-btn"
+                  onClick={backToChats}
+                  aria-label="Minimize call"
+                  title="Minimize"
+                >
+                  <Minimize2 size={18} />
+                </motion.button>
+
                 {isIncomingRinging ? (
                   <span
                     className={`vc-type-badge ${call.type === "video" ? "is-video" : "is-voice"}`}
@@ -1624,62 +3304,84 @@ export function CallsProvider({ children }) {
                     <h2>{call.peer?.name || "Your contact"}</h2>
                     <span
                       role="status"
-                      className={`vc-status ${call.status === "answered" && !connectionLost ? "is-connected" : ""}`}
+                      className={`vc-status vc-status-line ${call.status === "answered" && !connectionLost ? "is-connected" : ""}`}
                     >
-                      {call.status === "answered" && !connectionLost
-                        ? clock
-                        : call.status === "ringing"
-                          ? call.recipientReachable !== false
-                            ? "Ringing…"
-                            : "Calling…"
-                          : statusText}
+                      <span
+                        className={`vc-signal-dot ${canSignal ? "is-ok" : "is-warn"}`}
+                        title={canSignal ? "Connected" : "Reconnecting"}
+                      >
+                        {canSignal ? <Wifi size={12} /> : <WifiOff size={12} />}
+                      </span>
+                      <span>
+                        {call.status === "answered" && !connectionLost
+                          ? clock
+                          : call.status === "ringing"
+                            ? call.recipientReachable !== false
+                              ? "Ringing…"
+                              : "Calling…"
+                            : statusText}
+                      </span>
                     </span>
                   </div>
                 )}
-                <span
-                  className={`vc-net-indicator ${canSignal ? "is-ok" : "is-warn"}`}
-                  title={canSignal ? "Connected" : "Reconnecting"}
-                  aria-label={canSignal ? "Connected" : "Reconnecting"}
+
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.92 }}
+                  className="vc-top-btn"
+                  onClick={openAddSheet}
+                  aria-label="Add person to call"
+                  title="Add person"
                 >
-                  {canSignal ? <Wifi size={16} /> : <WifiOff size={16} />}
-                </span>
+                  <UserPlus size={18} />
+                </motion.button>
               </header>
 
-              {/* Centered Caller Avatar with Cream Ring & Multi-Layered Ripple Waves */}
+              {/* Floating Screen Share Active Pill */}
+              <AnimatePresence>
+                {screenSharing && (
+                  <motion.div
+                    className="vc-screen-share-pill"
+                    role="status"
+                    initial={{ opacity: 0, y: -12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -12 }}
+                  >
+                    <MonitorUp size={14} />
+                    <span>You are sharing your screen</span>
+                    <button
+                      type="button"
+                      onClick={() => stopScreenShare()}
+                    >
+                      Stop
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Centered Caller Avatar with Crisp Cream Ring & Lavender Sound Rings */}
               <div className="vc-avatar-stage">
                 <div className="vc-avatar-wrap">
-                  {[0, 0.85, 1.7, 2.55].map((delay, idx) => (
+                  {[0, 0.9, 1.8].map((delay, idx) => (
                     <motion.span
                       key={idx}
-                      className={`vc-pulse-ring ${idx % 2 ? "is-lav" : "is-cream"}`}
+                      className="vc-pulse-ring is-lav"
                       aria-hidden="true"
                       animate={
                         call.status === "ringing"
-                          ? { scale: [1, 1.35, 1.65], opacity: [0.35, 0.15, 0] }
-                          : { scale: [1, 1.24, 1.45], opacity: [0.16, 0.08, 0] }
+                          ? { scale: [1, 1.38, 1.72], opacity: [0.34, 0.14, 0] }
+                          : { scale: [1, 1.28, 1.52], opacity: [0.22, 0.08, 0] }
                       }
                       transition={{
-                        duration: call.status === "ringing" ? 3.2 : 4.6,
-                        delay: call.status === "ringing" ? delay : delay * 1.4,
+                        duration: call.status === "ringing" ? 2.8 : 4.2,
+                        delay,
                         repeat: Infinity,
                         ease: "easeOut",
                       }}
                     />
                   ))}
-                  {call.status === "ringing" && (
-                    <motion.span
-                      className="vc-direct-pulse"
-                      aria-hidden="true"
-                      animate={{ scale: [1, 1.18, 1], opacity: [0.45, 0.12, 0.45] }}
-                      transition={{
-                        duration: 1.8,
-                        repeat: Infinity,
-                        ease: "easeInOut",
-                      }}
-                    />
-                  )}
-                  <div className="vc-avatar-ring">
-                    <Avatar person={call.peer} size={190} />
+                  <div className="vc-avatar-ring is-compact-128">
+                    <Avatar person={call.peer} size={128} />
                   </div>
                 </div>
                 {isIncomingRinging && (
@@ -1692,7 +3394,13 @@ export function CallsProvider({ children }) {
                     </span>
                   </div>
                 )}
-                {!call.otherDevice && <audio ref={remoteVideo} autoPlay muted={!speakerOn} />}
+                {!call.otherDevice && (
+                  <audio
+                    ref={attachRemoteAudio}
+                    autoPlay
+                    data-kit-remote-media="true"
+                  />
+                )}
               </div>
 
               {/* Floating Rounded Bottom Control Sheet */}
@@ -1754,34 +3462,56 @@ export function CallsProvider({ children }) {
                   </div>
                 ) : (
                   <div className="vc-grid">
-                    {/* Row 1: Speaker, Video, Mute */}
-                    <div className="vc-ctrl-item">
+                    {/* Row 1: Speaker / Audio Output Picker, Video, Mute */}
+                    <div
+                      className="vc-ctrl-item vc-audio-anchor"
+                      ref={audioMenuRef}
+                    >
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className={`vc-circle-btn ${!speakerOn ? "is-active-lav" : ""}`}
-                        onClick={toggleSpeaker}
-                        aria-label={speakerOn ? "Mute speaker" : "Unmute speaker"}
-                        aria-pressed={!speakerOn}
+                        className={`vc-circle-btn ${isBtActive ? "is-active-lav" : audioRoute === "speaker" ? "is-active-cream" : ""}`}
+                        onClick={handleSpeakerClick}
+                        aria-label={
+                          hasMultipleOutputs
+                            ? "Choose audio output"
+                            : audioRoute === "speaker"
+                              ? "Switch to earpiece"
+                              : "Turn on speaker"
+                        }
+                        aria-expanded={hasMultipleOutputs ? audioMenuOpen : undefined}
+                        aria-pressed={audioRoute !== "earpiece"}
                       >
-                        {speakerOn ? <Volume2 size={22} /> : <VolumeX size={22} />}
+                        {isBtActive ? (
+                          <Bluetooth size={21} />
+                        ) : audioRoute === "speaker" ? (
+                          <Volume2 size={22} />
+                        ) : (
+                          <Volume1 size={22} />
+                        )}
                       </motion.button>
-                      <span>Speaker</span>
+                      <span>{isBtActive ? "Bluetooth" : "Speaker"}</span>
+
+                      {renderAudioPopover()}
                     </div>
 
                     <div className="vc-ctrl-item">
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className={`vc-circle-btn ${call.type === "video" && !camera ? "is-active-cream" : ""}`}
-                        onClick={call.type === "video" ? toggleCamera : undefined}
-                        disabled={call.type !== "video"}
-                        aria-label="Video camera"
+                        className={`vc-circle-btn ${call.type === "video" ? "is-active-cream" : ""}`}
+                        onClick={toggleVideoMode}
+                        disabled={switchingMode || call.status !== "answered"}
+                        aria-label={
+                          call.type === "video"
+                            ? "Switch to voice call"
+                            : "Switch to video call"
+                        }
                       >
-                        {call.type === "video" && !camera ? (
-                          <CameraOff size={22} />
+                        {call.type === "video" ? (
+                          <Video size={22} />
                         ) : (
-                          <Camera size={22} />
+                          <VideoOff size={22} />
                         )}
                       </motion.button>
                       <span>Video</span>
@@ -1791,7 +3521,7 @@ export function CallsProvider({ children }) {
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className={`vc-circle-btn ${muted ? "is-active-cream" : ""}`}
+                        className={`vc-circle-btn ${muted ? "is-active-lav" : ""}`}
                         onClick={toggleMute}
                         aria-label={muted ? "Unmute microphone" : "Mute microphone"}
                         aria-pressed={muted}
@@ -1801,18 +3531,47 @@ export function CallsProvider({ children }) {
                       <span>Mute</span>
                     </div>
 
-                    {/* Row 2: Minimize, Share/Sound, End */}
-                    <div className="vc-ctrl-item">
+                    {/* Row 2: More, Share, End */}
+                    <div className="vc-ctrl-item vc-more-anchor" ref={moreMenuRef}>
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className="vc-circle-btn"
-                        onClick={backToChats}
-                        aria-label="Minimize call"
+                        className={`vc-circle-btn ${moreOpen ? "is-active-lav" : ""}`}
+                        onClick={() => setMoreOpen((open) => !open)}
+                        aria-label="More call options"
+                        aria-expanded={moreOpen}
                       >
-                        <Minimize2 size={21} />
+                        <MoreHorizontal size={22} />
                       </motion.button>
-                      <span>Minimize</span>
+                      <span>More</span>
+                      <AnimatePresence>
+                        {moreOpen && (
+                          <motion.div
+                            className="vc-more-popover"
+                            role="menu"
+                            initial={{ opacity: 0, y: 8, scale: 0.94 }}
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            exit={{ opacity: 0, y: 6, scale: 0.94 }}
+                            transition={{
+                              type: "spring",
+                              stiffness: 440,
+                              damping: 30,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setMoreOpen(false);
+                                backToChats();
+                              }}
+                            >
+                              <MessageCircle size={16} />
+                              <span>Open chat</span>
+                            </button>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
                     </div>
 
                     <div className="vc-ctrl-item">
@@ -1828,7 +3587,9 @@ export function CallsProvider({ children }) {
                             whileTap={{ scale: 0.92 }}
                             className="vc-circle-btn is-active-lav"
                             onClick={() =>
-                              unlockCallAudio().then(setAudioReady).catch(showError)
+                              unlockCallAudio()
+                                .then(setAudioReady)
+                                .catch(showError)
                             }
                             aria-label="Enable call sound"
                           >
@@ -1838,14 +3599,20 @@ export function CallsProvider({ children }) {
                         </>
                       ) : (
                         <>
-                          <button
+                          <motion.button
                             type="button"
-                            className="vc-circle-btn"
-                            disabled
-                            aria-label="Screen sharing unavailable"
+                            whileTap={{ scale: 0.92 }}
+                            className={`vc-circle-btn ${screenSharing ? "is-active-cream" : ""}`}
+                            onClick={toggleScreenShare}
+                            disabled={call.status !== "answered"}
+                            aria-label={
+                              screenSharing
+                                ? "Stop screen sharing"
+                                : "Share screen"
+                            }
                           >
-                            <Share2 size={20} />
-                          </button>
+                            <MonitorUp size={21} />
+                          </motion.button>
                           <span>Share</span>
                         </>
                       )}
@@ -1870,6 +3637,107 @@ export function CallsProvider({ children }) {
           )}
         </motion.div>
       )}
+      </AnimatePresence>
+
+      {/* Add Person Bottom Sheet (shared for Voice & Video calls) */}
+      <AnimatePresence>
+        {addOpen && call && !minimized && (
+          <motion.div
+            className="vc-add-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) setAddOpen(false);
+            }}
+          >
+            <motion.div
+              className="vc-add-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Add to call"
+              initial={{ y: "100%" }}
+              animate={{ y: 0 }}
+              exit={{ y: "100%" }}
+              transition={{
+                type: "spring",
+                stiffness: 380,
+                damping: 34,
+              }}
+            >
+              <div className="vc-add-head">
+                <h3>Add to call</h3>
+                <button
+                  type="button"
+                  className="vc-top-btn is-compact"
+                  onClick={() => setAddOpen(false)}
+                  aria-label="Close"
+                >
+                  <X size={17} />
+                </button>
+              </div>
+              <div className="vc-add-search">
+                <Search size={15} />
+                <input
+                  value={addQuery}
+                  onChange={(e) => setAddQuery(e.target.value)}
+                  placeholder="Search contacts…"
+                  aria-label="Search contacts"
+                />
+              </div>
+              <div className="vc-add-list">
+                {addLoading ? (
+                  <p className="vc-add-empty">Loading contacts…</p>
+                ) : filteredAddContacts.length > 0 ? (
+                  filteredAddContacts.map((row) => (
+                    <div
+                      className="vc-add-row"
+                      key={String(row.user?._id || row.user?.id || row._id)}
+                    >
+                      <div className="vc-add-avatar-wrap">
+                        <Avatar person={row.user} size={40} />
+                        {row.user?.online && (
+                          <span
+                            className="vc-add-online-dot"
+                            aria-label="Online"
+                          />
+                        )}
+                      </div>
+                      <div className="vc-add-copy">
+                        <strong>{row.user?.name || "Contact"}</strong>
+                        <small>
+                          {row.user?.username ? `@${row.user.username}` : ""}
+                          {row.user?.username && row.user?.online ? " · " : ""}
+                          {row.user?.online ? "Online" : ""}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="vc-add-btn"
+                        onClick={() => {
+                          setAddOpen(false);
+                          store.dispatch(
+                            toast(
+                              `Group call invite coming soon for ${row.user?.name || "contact"}`,
+                            ),
+                          );
+                        }}
+                      >
+                        Add
+                      </button>
+                    </div>
+                  ))
+                ) : (
+                  <p className="vc-add-empty">
+                    {addContacts.length === 0
+                      ? "No other connected contacts found."
+                      : "No matching contacts found."}
+                  </p>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
       </AnimatePresence>
     </Context.Provider>
   );

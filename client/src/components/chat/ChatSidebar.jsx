@@ -1075,10 +1075,21 @@ export function ChatSidebar({
               );
             })
           ) : (
-            <Empty title="No conversations yet" Icon={MessageCircle}>
+            <Empty
+              title={
+                filter === "archived"
+                  ? "No archived chats"
+                  : query?.trim()
+                    ? "No matching chats"
+                    : "No conversations yet"
+              }
+              Icon={MessageCircle}
+            >
               {filter === "archived"
                 ? "Archived conversations will appear here."
-                : "Tap the + button below to start a chat or create a group."}
+                : query?.trim()
+                  ? "Try a different name or message keyword."
+                  : "Tap the + button below to start a chat or create a group."}
             </Empty>
           )}
         </div>

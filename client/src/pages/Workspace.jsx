@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Link,
   NavLink,
@@ -20,6 +21,7 @@ import {
   Lock,
   LogOut,
   MessageCircle,
+  MoreVertical,
   Palette,
   Pencil,
   Phone,
@@ -221,30 +223,117 @@ export function NotificationsPage() {
   );
 }
 
+function sentAgoText(value) {
+  if (!value) return "Pending";
+  const ts = new Date(value).getTime();
+  if (!Number.isFinite(ts)) return "Pending";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "Sent just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `Sent ${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `Sent ${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `Sent ${days}d ago`;
+  return `Sent ${Math.floor(days / 7)}w ago`;
+}
+
 export function Connections() {
   const data = useData("/users/connections");
+  const calls = useCalls();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
   const [searched, setSearched] = useState(false);
+  const [searching, setSearching] = useState(false);
   const [invitation, setInvitation] = useState("");
   const [tab, setTab] = useState("all");
+  const [cancelledIds, setCancelledIds] = useState(() => new Set());
+  const [optimisticSentIds, setOptimisticSentIds] = useState(() => new Set());
+  const [openMenu, setOpenMenu] = useState(null);
+  const menuPortalRef = useRef(null);
+  const searchTimerRef = useRef(null);
   const navigate = useNavigate();
+
   useEffect(() => {
     const handler = () => data.reload();
     socket.on("notification", handler);
     return () => socket.off("notification", handler);
   }, []);
-  async function search(event) {
-    event.preventDefault();
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDocDown = (event) => {
+      if (
+        !menuPortalRef.current?.contains(event.target) &&
+        !event.target.closest?.("[data-conn-menu-btn='true']")
+      ) {
+        setOpenMenu(null);
+      }
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") setOpenMenu(null);
+    };
+    const onClose = () => setOpenMenu(null);
+    document.addEventListener("pointerdown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onClose);
+    window.addEventListener("scroll", onClose, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onClose);
+      window.removeEventListener("scroll", onClose, true);
+    };
+  }, [openMenu]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    if (!trimmed) {
+      setResults([]);
+      setSearched(false);
+      setSearching(false);
+      return;
+    }
+    if (trimmed.length < 2) return;
+    searchTimerRef.current = setTimeout(() => {
+      runSearch(trimmed);
+    }, 320);
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    };
+  }, [query]);
+
+  async function runSearch(rawQuery) {
+    const q = rawQuery.trim();
+    if (q.length < 2) return;
+    setSearching(true);
     try {
-      setResults(
-        await request("get", "/users/search", null, { params: { q: query } }),
-      );
+      const found = await request("get", "/users/search", null, {
+        params: { q },
+      });
+      setResults(Array.isArray(found) ? found : []);
       setSearched(true);
     } catch (err) {
       showError(err);
+    } finally {
+      setSearching(false);
     }
   }
+
+  function search(event) {
+    event.preventDefault();
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    runSearch(query);
+  }
+
+  function clearSearch() {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    setQuery("");
+    setResults([]);
+    setSearched(false);
+  }
+
   async function invite() {
     try {
       const result = await request("post", "/users/invitations", {});
@@ -254,13 +343,132 @@ export function Connections() {
     }
   }
 
-  const incomingCount = data.data.filter(
+  async function handleCancelRequest(row) {
+    const targetName = row.user?.name || "user";
+    const targetUserId = String(row.user?._id || row.user?.id || "");
+    const reqId = row._id;
+    setCancelledIds((prev) => {
+      const next = new Set(prev);
+      next.add(reqId);
+      return next;
+    });
+    if (targetUserId) {
+      setOptimisticSentIds((prev) => {
+        const next = new Set(prev);
+        next.delete(targetUserId);
+        return next;
+      });
+    }
+    store.dispatch(toast(`Request to ${targetName} cancelled`));
+    try {
+      await request("delete", `/users/connections/${reqId}`);
+      await data.reload();
+      setCancelledIds((prev) => {
+        const next = new Set(prev);
+        next.delete(reqId);
+        return next;
+      });
+    } catch (err) {
+      setCancelledIds((prev) => {
+        const next = new Set(prev);
+        next.delete(reqId);
+        return next;
+      });
+      showError(err);
+    }
+  }
+
+  async function handleSendRequest(targetUser) {
+    const uid = String(targetUser?._id || targetUser?.id || "");
+    if (!uid) return;
+    setOptimisticSentIds((prev) => {
+      const next = new Set(prev);
+      next.add(uid);
+      return next;
+    });
+    try {
+      await action(
+        "post",
+        "/users/connections",
+        { user: targetUser._id },
+        data.reload,
+      );
+      store.dispatch(toast(`Request sent to ${targetUser.name}`));
+      setOptimisticSentIds((prev) => {
+        const next = new Set(prev);
+        next.delete(uid);
+        return next;
+      });
+    } catch {
+      setOptimisticSentIds((prev) => {
+        const next = new Set(prev);
+        next.delete(uid);
+        return next;
+      });
+    }
+  }
+
+  async function handleAcceptRequest(row) {
+    try {
+      await action(
+        "patch",
+        `/users/connections/${row._id}`,
+        { action: "accept" },
+        data.reload,
+      );
+      store.dispatch(toast(`Connected with ${row.user?.name || "user"}`));
+    } catch {}
+  }
+
+  async function handleDeclineRequest(row) {
+    setCancelledIds((prev) => {
+      const next = new Set(prev);
+      next.add(row._id);
+      return next;
+    });
+    try {
+      await request("patch", `/users/connections/${row._id}`, {
+        action: "reject",
+      });
+      await data.reload();
+      setCancelledIds((prev) => {
+        const next = new Set(prev);
+        next.delete(row._id);
+        return next;
+      });
+    } catch (err) {
+      setCancelledIds((prev) => {
+        const next = new Set(prev);
+        next.delete(row._id);
+        return next;
+      });
+      showError(err);
+    }
+  }
+
+  async function openDirectCall(person) {
+    try {
+      const value = await action("post", "/chat/direct", { user: person._id });
+      if (value?._id) calls.start(value._id, "voice", person);
+    } catch {}
+  }
+
+  const activeConnections = data.data.filter(
+    (row) => !cancelledIds.has(row._id),
+  );
+  const relationByUserId = new Map();
+  activeConnections.forEach((row) => {
+    const uid = String(row.user?._id || row.user?.id || "");
+    if (uid) relationByUserId.set(uid, row);
+  });
+
+  const incomingCount = activeConnections.filter(
     (row) => row.state === "pending" && row.incoming,
   ).length;
-  const outgoingCount = data.data.filter(
+  const outgoingCount = activeConnections.filter(
     (row) => row.state === "pending" && !row.incoming,
   ).length;
-  const visibleRows = data.data.filter((row) =>
+  const visibleRows = activeConnections.filter((row) =>
     tab === "all"
       ? row.state === "accepted"
       : row.state === "pending" && row.incoming === (tab === "incoming"),
@@ -339,66 +547,133 @@ export function Connections() {
 
         {/* Unified Integrated Pill Search Bar */}
         <form className="kit-integrated-search" onSubmit={search}>
-          <Search size={17} className="kit-search-icon" aria-hidden="true" />
+          <Search size={16} className="kit-search-icon" aria-hidden="true" />
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search username"
             aria-label="Search username"
-            minLength={2}
-            required
           />
-          <button type="submit" className="cream-pill-btn kit-search-submit">
-            Search
+          {query && (
+            <button
+              type="button"
+              className="kit-search-clear"
+              aria-label="Clear search"
+              onClick={clearSearch}
+            >
+              <X size={15} />
+            </button>
+          )}
+          <button
+            type="submit"
+            className="cream-pill-btn kit-search-submit"
+            disabled={searching || query.trim().length < 2}
+          >
+            {searching ? "…" : "Search"}
           </button>
         </form>
 
         {/* Search Results */}
-        {searched && (
-          <section className="kit-people-section">
-            <h2 className="kit-section-label">Search results</h2>
-            {results.length ? (
-              <div className="kit-people-list">
-                {results.map((row) => (
-                  <div className="kit-conn-card" key={row._id}>
-                    <div className="kit-conn-user">
-                      <span className="kit-conn-avatar">
-                        <Avatar person={row} size={44} />
-                      </span>
-                      <div className="kit-conn-text">
-                        <strong>{row.name}</strong>
-                        <small>@{row.username}</small>
+        <AnimatePresence>
+          {searched && (
+            <motion.section
+              className="kit-people-section"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.16 }}
+            >
+              <h2 className="kit-section-label">Search results</h2>
+              {results.length ? (
+                <div className="kit-people-list">
+                  {results.map((person) => {
+                    const uid = String(person._id || person.id || "");
+                    const relation = relationByUserId.get(uid);
+                    const isConnected = relation?.state === "accepted";
+                    const isIncoming =
+                      relation?.state === "pending" && relation.incoming;
+                    const isOutgoing =
+                      (relation?.state === "pending" && !relation.incoming) ||
+                      optimisticSentIds.has(uid);
+
+                    return (
+                      <div className="kit-conn-card" key={uid}>
+                        <div className="kit-conn-user">
+                          <span className="kit-conn-avatar">
+                            <Avatar person={person} size={44} />
+                            {person.online && (
+                              <span
+                                className="kit-conn-online-dot"
+                                aria-label="Online"
+                              />
+                            )}
+                          </span>
+                          <div className="kit-conn-text">
+                            <strong>{person.name}</strong>
+                            <small>@{person.username}</small>
+                          </div>
+                        </div>
+                        <div className="kit-conn-actions">
+                          {isConnected ? (
+                            <button
+                              type="button"
+                              className="kit-msg-btn"
+                              onClick={() =>
+                                action("post", "/chat/direct", {
+                                  user: person._id,
+                                })
+                                  .then((value) =>
+                                    navigate(`/app/chats/${value._id}`),
+                                  )
+                                  .catch(() => {})
+                              }
+                            >
+                              <MessageCircle size={15} />
+                              <span>Message</span>
+                            </button>
+                          ) : isIncoming ? (
+                            <button
+                              type="button"
+                              className="kit-accept-lav-btn"
+                              onClick={() => handleAcceptRequest(relation)}
+                            >
+                              <Check size={15} />
+                              <span>Accept</span>
+                            </button>
+                          ) : isOutgoing ? (
+                            <button
+                              type="button"
+                              className="kit-pending-cancel-btn"
+                              title="Tap to cancel request"
+                              onClick={() => {
+                                if (relation) handleCancelRequest(relation);
+                              }}
+                              disabled={!relation}
+                            >
+                              <span>Pending</span>
+                              {relation && <X size={13} />}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="cream-pill-btn btn-sm-pill"
+                              onClick={() => handleSendRequest(person)}
+                            >
+                              <UserRoundPlus size={14} />
+                              <span>Add</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                    <div className="kit-conn-actions">
-                      <button
-                        type="button"
-                        className="cream-pill-btn btn-sm-pill"
-                        onClick={() =>
-                          action(
-                            "post",
-                            "/users/connections",
-                            { user: row._id },
-                            data.reload,
-                          )
-                            .then(() =>
-                              store.dispatch(toast("Connection request sent")),
-                            )
-                            .catch(() => {})
-                        }
-                      >
-                        <UserRoundPlus size={14} />
-                        <span>Connect</span>
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="kit-people-empty-inline">No users found.</div>
-            )}
-          </section>
-        )}
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="kit-people-empty-inline">No users found.</div>
+              )}
+            </motion.section>
+          )}
+        </AnimatePresence>
 
         {/* Modern Segmented Tab Control */}
         <div
@@ -449,110 +724,135 @@ export function Connections() {
           </div>
         ) : visibleRows.length ? (
           <div className="kit-people-list">
-            {visibleRows.map((row) => (
-              <div className="kit-conn-card" key={row._id}>
-                <div className="kit-conn-user">
-                  <span className="kit-conn-avatar">
-                    <Avatar person={row.user} size={44} />
-                  </span>
-                  <div className="kit-conn-text">
-                    <strong>{row.user.name}</strong>
-                    <small>@{row.user.username}</small>
+            <AnimatePresence initial={false}>
+              {visibleRows.map((row) => (
+                <motion.div
+                  layout
+                  className="kit-conn-card"
+                  key={row._id}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, x: -24, height: 0, marginBottom: 0, paddingTop: 0, paddingBottom: 0, overflow: "hidden" }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                >
+                  <div className="kit-conn-user">
+                    <span className="kit-conn-avatar">
+                      <Avatar person={row.user} size={44} />
+                      {row.state === "accepted" && row.user?.online && (
+                        <span
+                          className="kit-conn-online-dot"
+                          aria-label="Online"
+                        />
+                      )}
+                    </span>
+                    <div className="kit-conn-text">
+                      <strong>{row.user.name}</strong>
+                      <small>
+                        @{row.user.username}
+                        {row.state === "pending" && !row.incoming && (
+                          <span className="kit-conn-time">
+                            {" "}
+                            · {sentAgoText(row.createdAt || row.updatedAt)}
+                          </span>
+                        )}
+                      </small>
+                    </div>
                   </div>
-                </div>
 
-                <div className="kit-conn-actions">
-                  {row.state === "accepted" ? (
-                    <>
+                  <div className="kit-conn-actions">
+                    {row.state === "accepted" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="kit-msg-btn"
+                          aria-label={`Message ${row.user.name}`}
+                          title="Message"
+                          onClick={() =>
+                            action("post", "/chat/direct", {
+                              user: row.user._id,
+                            })
+                              .then((value) =>
+                                navigate(`/app/chats/${value._id}`),
+                              )
+                              .catch(() => {})
+                          }
+                        >
+                          <MessageCircle size={17} />
+                          <span className="kit-msg-label">Message</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="kit-icon-neutral-btn"
+                          aria-label={`Call ${row.user.name}`}
+                          title="Voice call"
+                          onClick={() => openDirectCall(row.user)}
+                        >
+                          <Phone size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          data-conn-menu-btn="true"
+                          className={`kit-icon-neutral-btn ${openMenu?.id === row._id ? "is-open" : ""}`}
+                          aria-label={`More options for ${row.user.name}`}
+                          aria-haspopup="menu"
+                          aria-expanded={openMenu?.id === row._id}
+                          onClick={(event) => {
+                            const rect =
+                              event.currentTarget.getBoundingClientRect();
+                            setOpenMenu((prev) =>
+                              prev?.id === row._id
+                                ? null
+                                : {
+                                    id: row._id,
+                                    row,
+                                    top: rect.bottom + 6,
+                                    right: Math.max(
+                                      12,
+                                      window.innerWidth - rect.right,
+                                    ),
+                                  },
+                            );
+                          }}
+                        >
+                          <MoreVertical size={17} />
+                        </button>
+                      </>
+                    ) : row.incoming ? (
+                      <>
+                        <button
+                          type="button"
+                          className="kit-msg-btn"
+                          aria-label={`Accept ${row.user.name}`}
+                          title="Accept request"
+                          onClick={() => handleAcceptRequest(row)}
+                        >
+                          <Check size={16} />
+                          <span className="kit-msg-label">Accept</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="kit-decline-btn"
+                          aria-label={`Decline ${row.user.name}`}
+                          title="Decline request"
+                          onClick={() => handleDeclineRequest(row)}
+                        >
+                          Decline
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        className="kit-msg-btn"
-                        aria-label={`Message ${row.user.name}`}
-                        title="Message"
-                        onClick={() =>
-                          action("post", "/chat/direct", { user: row.user._id })
-                            .then((value) =>
-                              navigate(`/app/chats/${value._id}`),
-                            )
-                            .catch(() => {})
-                        }
+                        className="kit-cancel-btn"
+                        aria-label={`Cancel request to ${row.user.name}`}
+                        onClick={() => handleCancelRequest(row)}
                       >
-                        <MessageCircle size={17} />
-                        <span className="kit-msg-label">Message</span>
+                        Cancel
                       </button>
-                      <button
-                        type="button"
-                        className="kit-icon-danger-btn"
-                        aria-label="Remove"
-                        title="Remove connection"
-                        onClick={() => {
-                          if (confirm("Remove connection?"))
-                            action(
-                              "delete",
-                              `/users/connections/${row._id}`,
-                              null,
-                              data.reload,
-                            ).catch(() => {});
-                        }}
-                      >
-                        <UserMinus size={17} />
-                      </button>
-                    </>
-                  ) : row.incoming ? (
-                    <>
-                      <button
-                        type="button"
-                        className="kit-msg-btn"
-                        aria-label={`Accept ${row.user.name}`}
-                        title="Accept request"
-                        onClick={() =>
-                          action(
-                            "patch",
-                            `/users/connections/${row._id}`,
-                            { action: "accept" },
-                            data.reload,
-                          ).catch(() => {})
-                        }
-                      >
-                        <Check size={17} />
-                        <span className="kit-msg-label">Accept</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="kit-icon-danger-btn"
-                        aria-label="Decline"
-                        title="Decline request"
-                        onClick={() =>
-                          action(
-                            "patch",
-                            `/users/connections/${row._id}`,
-                            { action: "reject" },
-                            data.reload,
-                          ).catch(() => {})
-                        }
-                      >
-                        <X size={17} />
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-outline kit-dark-outline kit-cancel-btn"
-                      onClick={() =>
-                        action(
-                          "delete",
-                          `/users/connections/${row._id}`,
-                          null,
-                          data.reload,
-                        ).catch(() => {})
-                      }
-                    >
-                      Cancel
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
+                    )}
+                  </div>
+                </motion.div>
+              ))}
+            </AnimatePresence>
           </div>
         ) : (
           <div className="kit-people-empty">
@@ -567,9 +867,97 @@ export function Connections() {
                   : "No sent requests"}
             </h3>
             <p>Search usernames or share an invite link to connect.</p>
+            <button
+              type="button"
+              className={
+                tab === "incoming"
+                  ? "kit-empty-outline-btn"
+                  : "cream-pill-btn btn-sm-pill kit-empty-cta"
+              }
+              onClick={invite}
+            >
+              <Share2 size={14} />
+              <span>
+                {tab === "all" ? "Invite a friend" : "Share invite link"}
+              </span>
+            </button>
           </div>
         )}
       </div>
+
+      {/* Portaled Overflow Menu for Connection Actions */}
+      {createPortal(
+        <AnimatePresence>
+          {openMenu && (
+            <motion.div
+              ref={menuPortalRef}
+              className="kit-conn-menu"
+              role="menu"
+              initial={{ opacity: 0, scale: 0.94, y: -4 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: -4 }}
+              transition={{ duration: 0.14 }}
+              style={{
+                position: "fixed",
+                top: openMenu.top,
+                right: openMenu.right,
+                zIndex: 980,
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.row;
+                  setOpenMenu(null);
+                  if (confirm(`Remove ${target.user.name} from connections?`)) {
+                    action(
+                      "delete",
+                      `/users/connections/${target._id}`,
+                      null,
+                      data.reload,
+                    )
+                      .then(() =>
+                        store.dispatch(
+                          toast(`Removed ${target.user.name}`),
+                        ),
+                      )
+                      .catch(() => {});
+                  }
+                }}
+              >
+                <UserMinus size={15} />
+                <span>Remove connection</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="is-danger"
+                onClick={() => {
+                  const target = openMenu.row;
+                  setOpenMenu(null);
+                  if (confirm(`Block ${target.user.name}?`)) {
+                    action(
+                      "post",
+                      "/users/blocks",
+                      { user: target.user._id },
+                      data.reload,
+                    )
+                      .then(() =>
+                        store.dispatch(toast(`Blocked ${target.user.name}`)),
+                      )
+                      .catch(() => {});
+                  }
+                }}
+              >
+                <Ban size={15} />
+                <span>Block user</span>
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
     </div>
   );
 }

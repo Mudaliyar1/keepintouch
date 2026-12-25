@@ -1306,7 +1306,7 @@ export function MessageBubble({
         >
           <div className="bubble-anchor" ref={bubbleAnchorRef}>
             <div
-              className={`message-bubble ${isImageOnly ? "has-image-only" : ""} ${isVideoOnly ? "has-video-only" : ""} ${isVoiceOnly ? "has-voice-only" : ""} ${isDocOnly ? "has-doc-only" : ""} ${!message.deletedAt && message.media?.mime?.startsWith("image/") && !isImageOnly ? "has-image-with-text" : ""} ${!message.deletedAt && message.media?.mime?.startsWith("video/") && !isVideoOnly ? "has-video-with-text" : ""}`}
+              className={`message-bubble ${isImageOnly ? "has-image-only" : ""} ${isVideoOnly ? "has-video-only" : ""} ${isVoiceOnly ? "has-voice-only" : ""} ${isDocOnly ? "has-doc-only" : ""} ${!message.deletedAt && message.media?.mime?.startsWith("image/") && !isImageOnly ? "has-image-with-text" : ""} ${!message.deletedAt && !isVoiceMedia(message.media) && message.media?.mime?.startsWith("video/") && !isVideoOnly ? "has-video-with-text" : ""}`}
               onPointerDown={(event) => {
                 if (event.button !== 0 || message.state) return;
                 clearHold();
@@ -1318,7 +1318,7 @@ export function MessageBubble({
                 if (
                   point &&
                   Math.hypot(event.clientX - point.x, event.clientY - point.y) >
-                    8
+                    10
                 )
                   clearHold();
               }}

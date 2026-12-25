@@ -500,6 +500,7 @@ export async function callEvent(user, socket, event, input) {
       from: user.id,
       ...(typeof data.camera === "boolean" ? { camera: data.camera } : {}),
       ...(typeof data.muted === "boolean" ? { muted: data.muted } : {}),
+      ...(typeof data.screen === "boolean" ? { screen: data.screen } : {}),
     };
     for (const [memberId, memberSession] of sessions.members.entries()) {
       if (memberId !== user.id) emitSession(memberSession, "call:media-state", payload);

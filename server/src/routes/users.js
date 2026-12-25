@@ -225,6 +225,8 @@ userRouter.get("/connections", async (req, res) => {
           _id: row.id,
           state: row.state,
           incoming: String(row.requester) !== req.user.id,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
           user: await visibleUser(
             req.user.id,
             await User.findById(
