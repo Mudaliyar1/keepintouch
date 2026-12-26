@@ -34,6 +34,7 @@ import {
   Trash2,
   Video,
 } from "lucide-react";
+import { Avatar } from "../common";
 import { request, showError } from "../../store";
 import {
   QUICK_EMOJIS,
@@ -540,15 +541,51 @@ export function LocalAttachmentPreview({ file }) {
   return <Paperclip size={17} />;
 }
 
-export function MessageReceipt({ message }) {
+export function MessageReceipt({
+  message,
+  expectedRecipients,
+  isGroup = false,
+}) {
+  const explicitIds = Array.isArray(message.recipientIds)
+    ? message.recipientIds.map(String)
+    : null;
+  const required =
+    typeof message.recipientCount === "number"
+      ? message.recipientCount
+      : typeof expectedRecipients === "number"
+        ? expectedRecipients
+        : isGroup
+          ? null
+          : 1;
+  const senderId = String(message.sender?._id || message.sender || "");
+  const eligibleSet = explicitIds ? new Set(explicitIds) : null;
+  const relevantReceipts = (message.receipts || []).filter((row) => {
+    const uid = String(row.user || "");
+    if (!uid || uid === senderId) return false;
+    return eligibleSet ? eligibleSet.has(uid) : true;
+  });
+  const readUsers = new Set(
+    relevantReceipts
+      .filter((row) => row.readAt)
+      .map((row) => String(row.user)),
+  );
+  const deliveredUsers = new Set(
+    relevantReceipts
+      .filter((row) => row.deliveredAt || row.readAt)
+      .map((row) => String(row.user)),
+  );
+  const allRead =
+    required !== null && required > 0 && readUsers.size >= required;
+  const allDelivered =
+    required !== null && required > 0 && deliveredUsers.size >= required;
   const status =
     message.state === "sending"
       ? "Sending"
       : message.state === "failed"
         ? "Failed"
-        : message.receipts?.some((row) => row.readAt)
+        : allRead
           ? "Read"
-          : message.receipts?.some((row) => row.deliveredAt)
+          : allDelivered
             ? "Delivered"
             : "Sent";
   return (
@@ -1123,6 +1160,9 @@ export function MessageBubble({
   isGrouped = false,
   isHighlighted = false,
   searchQuery = "",
+  isGroup = false,
+  expectedRecipients,
+  onOpenProfile,
 }) {
   const sender = message.sender?.name || "You";
   const bubbleAnchorRef = useRef(null);
@@ -1244,10 +1284,45 @@ export function MessageBubble({
         initial={{ opacity: 0, y: 10, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-        className={`message-row ${own ? "own" : ""} ${isGrouped ? "is-grouped" : ""} ${hasReactions ? "has-reactions" : ""} ${selected ? "message-selected" : ""} ${isHighlighted ? "is-jump-highlight" : ""}`}
+        className={`message-row ${own ? "own" : ""} ${isGroup && !own && !message.system ? "has-group-avatar" : ""} ${isGrouped ? "is-grouped" : ""} ${hasReactions ? "has-reactions" : ""} ${selected ? "message-selected" : ""} ${isHighlighted ? "is-jump-highlight" : ""}`}
       >
+      <div className={isGroup && !own && !message.system ? "group-msg-layout" : "group-msg-plain"}>
+        {isGroup && !own && !message.system && (
+          <div className="group-msg-avatar-col">
+            {showAuthor ? (
+              <button
+                type="button"
+                className="group-msg-avatar-btn"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenProfile?.(message.sender);
+                }}
+                aria-label={`View ${sender}'s profile`}
+                title={`View ${sender}`}
+              >
+                <Avatar person={message.sender} size={30} />
+              </button>
+            ) : (
+              <span className="group-msg-avatar-spacer" aria-hidden="true" />
+            )}
+          </div>
+        )}
+        <div className="group-msg-content-col">
       {!own && showAuthor && sender && !message.replyTo && (
-        <span className="message-author">{sender}</span>
+        isGroup && onOpenProfile ? (
+          <button
+            type="button"
+            className="message-author is-clickable"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenProfile(message.sender);
+            }}
+          >
+            {sender}
+          </button>
+        ) : (
+          <span className="message-author">{sender}</span>
+        )
       )}
       {!message.deletedAt && message.replyTo && (
         <div className={`ig-reply-stack ${own ? "own" : ""}`}>
@@ -1403,7 +1478,13 @@ export function MessageBubble({
       {(showMeta || (own && !message.deletedAt) || message.state === "failed") && (
         <div className="bubble-meta">
           <span>{timeOf(message.createdAt)}</span>
-          {own && !message.deletedAt && <MessageReceipt message={message} />}
+          {own && !message.deletedAt && (
+            <MessageReceipt
+              message={message}
+              isGroup={isGroup}
+              expectedRecipients={expectedRecipients}
+            />
+          )}
           {message.state === "failed" && (
             <button
               type="button"
@@ -1421,6 +1502,8 @@ export function MessageBubble({
           )}
         </div>
       )}
+        </div>
+      </div>
       </motion.div>
     </div>
     <AnimatePresence>

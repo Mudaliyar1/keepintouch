@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link, useNavigate } from "react-router-dom";
 import { useDispatch, useSelector } from "react-redux";
 import { AnimatePresence, motion } from "framer-motion";
@@ -271,7 +272,7 @@ export function Modal({ title, children, close, className = "" }) {
     document.addEventListener("keydown", handle);
     return () => document.removeEventListener("keydown", handle);
   }, [close]);
-  return (
+  return createPortal(
     <motion.div
       className="modal-backdrop-kit"
       initial={{ opacity: 0 }}
@@ -304,7 +305,8 @@ export function Modal({ title, children, close, className = "" }) {
         </header>
         {children}
       </motion.section>
-    </motion.div>
+    </motion.div>,
+    document.body,
   );
 }
 let installEvent;

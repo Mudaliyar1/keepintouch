@@ -1,28 +1,57 @@
 import express from "express";
+import crypto from "node:crypto";
 import { z } from "zod";
 import {
+  Call,
+  Connection,
   Conversation,
+  GroupEvent,
   Member,
   Message,
   Media,
   Receipt,
   User,
-  Call,
 } from "../models.js";
 import { fail, objectId } from "../security.js";
 import {
   allowed,
   blocked,
   broadcastConversation,
+  canDirectMessage,
   connected,
   directConversation,
   emitUser,
   notify,
   requireMember,
+  sharedGroup,
   visibleUser,
 } from "../services/social.js";
+import { pair } from "../security.js";
+import { getActiveGroupCalls } from "./calls.js";
 
 export const chatRouter = express.Router();
+const visibilityFilter = (userId) => ({
+  $or: [
+    { visibleTo: { $exists: false } },
+    { visibleTo: { $size: 0 } },
+    { visibleTo: userId },
+  ],
+});
+
+const sinceDate = (member) => {
+  const ms = Math.max(
+    member?.clearedAt?.getTime() || 0,
+    member?.historyFrom?.getTime() || 0,
+  );
+  return ms > 0 ? new Date(ms) : null;
+};
+
+const isVoiceAttachment = (item) =>
+  !item ||
+  item.category === "voice" ||
+  Boolean(item.mime?.startsWith("audio/")) ||
+  /^(voice|audio)[-_]/i.test(item.filename || "");
+
 const messageInput = z.object({
   conversation: objectId,
   clientId: z.string().uuid(),
@@ -38,26 +67,62 @@ async function presentMessages(messages, user) {
   const mediaIds = rows
     .filter((row) => row.media && !row.deletedAt)
     .map((row) => row.media);
-  const ownIds = rows
-    .filter((row) => String(row.sender) === String(user))
-    .map((row) => row._id);
-  const [senders, attachments, receipts] = await Promise.all([
-    User.find({ _id: { $in: senderIds } })
-      .select("name username")
-      .lean(),
-    mediaIds.length
-      ? Media.find({ _id: { $in: mediaIds } })
-          .select("filename mime bytes category")
-          .lean()
-      : [],
-    ownIds.length
-      ? Receipt.find({ message: { $in: ownIds } })
-          .select("message user deliveredAt readAt")
-          .lean()
-      : [],
-  ]);
-  const people = new Map(senders.map((sender) => [String(sender._id), sender]));
+  const ownRows = rows.filter((row) => String(row.sender) === String(user));
+  const ownIds = ownRows.map((row) => row._id);
+  const ownConvIds = [...new Set(ownRows.map((row) => String(row.conversation)))];
+  const [senders, attachments, receipts, groupConvs, groupMembers] =
+    await Promise.all([
+      User.find({ _id: { $in: senderIds } })
+        .select("name username avatar privacy")
+        .lean(),
+      mediaIds.length
+        ? Media.find({ _id: { $in: mediaIds } })
+            .select("filename mime bytes category")
+            .lean()
+        : [],
+      ownIds.length
+        ? Receipt.find({ message: { $in: ownIds } })
+            .select("message user deliveredAt readAt")
+            .lean()
+        : [],
+      ownConvIds.length
+        ? Conversation.find({ _id: { $in: ownConvIds }, type: "group" })
+            .select("_id")
+            .lean()
+        : [],
+      ownConvIds.length
+        ? Member.find({
+            conversation: { $in: ownConvIds },
+            user: { $ne: user },
+          })
+            .select("conversation user historyFrom")
+            .lean()
+        : [],
+    ]);
+  const people = new Map(
+    senders.map((sender) => {
+      const canShowAvatar =
+        String(sender._id) === String(user) ||
+        sender.privacy?.avatar !== "nobody";
+      return [
+        String(sender._id),
+        {
+          _id: sender._id,
+          name: sender.name,
+          username: sender.username,
+          ...(canShowAvatar && sender.avatar ? { avatar: sender.avatar } : {}),
+        },
+      ];
+    }),
+  );
   const media = new Map(attachments.map((item) => [String(item._id), item]));
+  const groupSet = new Set(groupConvs.map((conv) => String(conv._id)));
+  const membersByConv = new Map();
+  for (const member of groupMembers) {
+    const key = String(member.conversation);
+    if (!membersByConv.has(key)) membersByConv.set(key, []);
+    membersByConv.get(key).push(member);
+  }
   const byMessage = new Map();
   for (const receipt of receipts) {
     const key = String(receipt.message);
@@ -72,9 +137,28 @@ async function presentMessages(messages, user) {
       row.text = "";
       row.reactions = [];
     }
-    if (senderId === String(user))
+    if (senderId === String(user)) {
       row.receipts = byMessage.get(String(row._id)) || [];
+      const convId = String(row.conversation);
+      if (groupSet.has(convId)) {
+        const msgTime = row.createdAt ? new Date(row.createdAt).getTime() : 0;
+        const visibleSet =
+          Array.isArray(row.visibleTo) && row.visibleTo.length
+            ? new Set(row.visibleTo.map(String))
+            : null;
+        const eligible = (membersByConv.get(convId) || []).filter(
+          (m) =>
+            (!m.historyFrom || msgTime > new Date(m.historyFrom).getTime()) &&
+            (!visibleSet || visibleSet.has(String(m.user))),
+        );
+        row.recipientIds = eligible.map((m) => String(m.user));
+        row.recipientCount = row.recipientIds.length;
+      } else {
+        row.recipientCount = 1;
+      }
+    }
     delete row.hiddenBy;
+    delete row.visibleTo;
     return row;
   });
 }
@@ -151,12 +235,20 @@ export async function sendMessage(user, input) {
       fail(409, "Message identifier already in use");
     return presentMessage(message, user.id);
   }
-  await Conversation.updateOne(
-    { _id: conversation.id },
-    { $max: { lastMessage: message._id } },
-  );
+  await Promise.all([
+    Conversation.updateOne(
+      { _id: conversation.id },
+      { $max: { lastMessage: message._id } },
+    ),
+    Member.updateMany(
+      { conversation: conversation.id, deleted: true },
+      { $set: { deleted: false } },
+    ),
+  ]);
   const row = await presentMessage(message, user.id);
   delete row.receipts;
+  const senderRecipientIds = row.recipientIds;
+  delete row.recipientIds;
   await broadcastConversation(conversation.id, "message", row);
   const members = await Member.find({
     conversation: conversation.id,
@@ -174,7 +266,11 @@ export async function sendMessage(user, input) {
       ),
     ),
   );
-  return { ...row, receipts: [] };
+  return {
+    ...row,
+    receipts: [],
+    ...(senderRecipientIds && { recipientIds: senderRecipientIds }),
+  };
 }
 export async function receipt(user, messageId, read = false) {
   const message = await Message.findById(objectId.parse(messageId));
@@ -231,10 +327,13 @@ export async function syncPendingDeliveries(user, socket) {
   );
   const conversations = memberships
     .filter((member) => member.conversation && !member.conversation.restricted)
-    .map((member) => ({
-      conversation: member.conversation._id,
-      ...(member.clearedAt && { createdAt: { $gt: member.clearedAt } }),
-    }));
+    .map((member) => {
+      const since = sinceDate(member);
+      return {
+        conversation: member.conversation._id,
+        ...(since && { createdAt: { $gt: since } }),
+      };
+    });
   if (!conversations.length) return;
   let cursor;
   while (socket.connected) {
@@ -242,6 +341,7 @@ export async function syncPendingDeliveries(user, socket) {
       {
         $match: {
           $or: conversations,
+          ...visibilityFilter(user._id),
           sender: { $ne: user._id },
           hiddenBy: { $ne: user._id },
           ...(cursor && { _id: { $gt: cursor } }),
@@ -285,7 +385,10 @@ export async function syncPendingDeliveries(user, socket) {
   }
 }
 chatRouter.get("/conversations", async (req, res) => {
-  const memberships = await Member.find({ user: req.user.id })
+  const memberships = await Member.find({
+    user: req.user.id,
+    deleted: { $ne: true },
+  })
     .populate("conversation")
     .sort({ pinned: -1, updatedAt: -1 });
   const rows = await Promise.all(
@@ -294,21 +397,31 @@ chatRouter.get("/conversations", async (req, res) => {
       if (!conversation || conversation.restricted) return null;
       let peer;
       let isConnected = true;
+      let canMessage = true;
       if (conversation.type === "direct") {
         const other = await Member.findOne({
           conversation: conversation.id,
           user: { $ne: req.user.id },
         });
+        isConnected = other ? await connected(req.user.id, other.user) : false;
+        const isShared =
+          other && !isConnected
+            ? await sharedGroup(req.user.id, other.user)
+            : false;
         peer =
           other &&
-          (await visibleUser(req.user.id, await User.findById(other.user)));
+          (await visibleUser(req.user.id, await User.findById(other.user), {
+            inSharedGroup: isShared,
+          }));
         if (!peer) return null;
-        isConnected = await connected(req.user.id, other.user);
+        canMessage = isConnected || (await canDirectMessage(req.user.id, other.user));
       }
+      const since = sinceDate(member);
       const filter = {
         conversation: conversation.id,
+        ...visibilityFilter(req.user._id),
         hiddenBy: { $ne: req.user.id },
-        ...(member.clearedAt && { createdAt: { $gt: member.clearedAt } }),
+        ...(since && { createdAt: { $gt: since } }),
       };
       const [last, unreadCount, lastCall] = await Promise.all([
         Message.findOne(filter).sort({ _id: -1 }),
@@ -319,7 +432,7 @@ chatRouter.get("/conversations", async (req, res) => {
             $gt: new Date(
               Math.max(
                 member.readAt?.getTime() || 0,
-                member.clearedAt?.getTime() || 0,
+                since?.getTime() || 0,
               ),
             ),
           },
@@ -332,7 +445,7 @@ chatRouter.get("/conversations", async (req, res) => {
                 { recipient: req.user.id },
                 { participants: req.user.id },
               ],
-              ...(member.clearedAt && { createdAt: { $gt: member.clearedAt } }),
+              ...(since && { createdAt: { $gt: since } }),
             })
               .sort({ _id: -1 })
               .lean()
@@ -342,6 +455,7 @@ chatRouter.get("/conversations", async (req, res) => {
         ...conversation.toObject(),
         peer,
         connected: isConnected,
+        canMessage,
         settings: {
           pinned: member.pinned,
           archived: member.archived,
@@ -356,6 +470,27 @@ chatRouter.get("/conversations", async (req, res) => {
     }),
   );
   const visibleRows = rows.filter(Boolean);
+  const groupIds = visibleRows
+    .filter((row) => row.type === "group")
+    .map((row) => row._id);
+  const [activeGroupCalls, groupCounts] = await Promise.all([
+    getActiveGroupCalls(groupIds),
+    groupIds.length
+      ? Member.aggregate([
+          { $match: { conversation: { $in: groupIds } } },
+          { $group: { _id: "$conversation", count: { $sum: 1 } } },
+        ])
+      : [],
+  ]);
+  const memberCountMap = new Map(
+    groupCounts.map((item) => [String(item._id), item.count]),
+  );
+  for (const row of visibleRows) {
+    if (row.type === "group") {
+      row.activeCall = activeGroupCalls.get(String(row._id)) || null;
+      row.memberCount = memberCountMap.get(String(row._id)) || 0;
+    }
+  }
   const previews = await presentMessages(
     visibleRows.map((row) => row.last).filter(Boolean),
     req.user.id,
@@ -408,6 +543,28 @@ chatRouter.post("/groups", async (req, res) => {
       user,
     })),
   ]);
+  const memberUsers = data.members.length
+    ? await User.find({ _id: { $in: [...new Set(data.members)] } })
+        .select("name")
+        .lean()
+    : [];
+  const memberNames = new Map(memberUsers.map((u) => [String(u._id), u.name]));
+  await GroupEvent.create([
+    {
+      conversation: conversation.id,
+      type: "created",
+      actor: req.user.id,
+      target: req.user.id,
+      text: `${req.user.name} created the group`,
+    },
+    ...[...new Set(data.members)].map((userId) => ({
+      conversation: conversation.id,
+      type: "added",
+      actor: req.user.id,
+      target: userId,
+      text: `${req.user.name} added ${memberNames.get(String(userId)) || "a member"}`,
+    })),
+  ]);
   await Promise.allSettled(
     data.members.map((user) =>
       notify(
@@ -421,17 +578,58 @@ chatRouter.post("/groups", async (req, res) => {
   res.status(201).json(conversation);
 });
 chatRouter.get("/:id/members", async (req, res) => {
-  await requireMember(req.user.id, req.params.id);
+  const { conversation } = await requireMember(req.user.id, req.params.id);
   const rows = await Member.find({ conversation: req.params.id });
+  const otherPairs = rows
+    .filter((row) => String(row.user) !== req.user.id)
+    .map((row) => pair(req.user.id, row.user));
+  const connRows = otherPairs.length
+    ? await Connection.find({ pair: { $in: otherPairs } }).lean()
+    : [];
+  const connByPair = new Map(connRows.map((c) => [c.pair, c]));
   res.json(
     (
       await Promise.all(
-        rows.map(async (row) => ({
-          role: row.role,
-          user: await visibleUser(req.user.id, await User.findById(row.user)),
-        })),
+        rows.map(async (row) => {
+          const target = await User.findById(row.user);
+          const visible = await visibleUser(req.user.id, target, {
+            inSharedGroup: conversation.type === "group",
+          });
+          if (!visible) return null;
+          const uid = String(row.user);
+          if (uid === req.user.id) {
+            return {
+              role: row.role,
+              user: visible,
+              self: true,
+              canMessage: false,
+              canRequest: false,
+              connection: null,
+            };
+          }
+          const connDoc = connByPair.get(pair(req.user.id, uid));
+          const [canMessage, canRequest] = await Promise.all([
+            canDirectMessage(req.user.id, uid),
+            allowed(req.user.id, uid, "requests"),
+          ]);
+          return {
+            role: row.role,
+            user: visible,
+            self: false,
+            canMessage,
+            canRequest,
+            groupMessagesPolicy: target?.privacy?.groupMessages || "everyone",
+            connection: connDoc
+              ? {
+                  _id: String(connDoc._id),
+                  state: connDoc.state,
+                  incoming: String(connDoc.requester) !== req.user.id,
+                }
+              : null,
+          };
+        }),
       )
-    ).filter((row) => row.user),
+    ).filter(Boolean),
   );
 });
 chatRouter.patch("/:id/group", async (req, res) => {
@@ -472,24 +670,58 @@ chatRouter.post("/:id/members", async (req, res) => {
     req.params.id,
     "add",
   );
-  const target = objectId.parse(req.body.user);
-  if (
-    conversation.type !== "group" ||
-    !(await connected(req.user.id, target)) ||
-    !(await allowed(req.user.id, target, "groups"))
-  )
-    fail(403, "Member unavailable");
-  await Member.updateOne(
-    { conversation: conversation.id, user: target },
-    { $setOnInsert: { conversation: conversation.id, user: target } },
-    { upsert: true },
+  if (conversation.type !== "group") fail(400, "Group required");
+  const targets = [
+    ...new Set(
+      Array.isArray(req.body?.users)
+        ? req.body.users.map((value) => objectId.parse(value))
+        : [objectId.parse(req.body.user)],
+    ),
+  ];
+  if (!targets.length) fail(400, "Select at least one member");
+  for (const target of targets) {
+    if (
+      !(await connected(req.user.id, target)) ||
+      !(await allowed(req.user.id, target, "groups"))
+    )
+      fail(403, "Member unavailable");
+  }
+  const shareHistory = z.boolean().default(false).parse(req.body?.shareHistory);
+  const historyFloor = shareHistory ? null : new Date();
+  const targetUsers = await User.find({ _id: { $in: targets } })
+    .select("name")
+    .lean();
+  const namesById = new Map(targetUsers.map((u) => [String(u._id), u.name]));
+  await Promise.all(
+    targets.map(async (target) => {
+      const result = await Member.updateOne(
+        { conversation: conversation.id, user: target },
+        {
+          $setOnInsert: { conversation: conversation.id, user: target },
+          ...(shareHistory
+            ? { $unset: { historyFrom: "" }, $set: { clearedAt: null } }
+            : { $set: { historyFrom: historyFloor } }),
+        },
+        { upsert: true },
+      );
+      if (result.upsertedCount) {
+        await GroupEvent.create({
+          conversation: conversation.id,
+          type: "added",
+          actor: req.user.id,
+          target,
+          text: `${req.user.name} added ${namesById.get(String(target)) || "a member"}`,
+        });
+      }
+      await notify(
+        target,
+        "group",
+        `Added to ${conversation.name}`,
+        `/app/chats/${conversation.id}`,
+      );
+    }),
   );
-  await notify(
-    target,
-    "group",
-    `Added to ${conversation.name}`,
-    `/app/chats/${conversation.id}`,
-  );
+  await broadcastConversation(conversation.id, "conversation", conversation.id);
   res.json({ success: true });
 });
 chatRouter.patch("/:id/members/:user", async (req, res) => {
@@ -502,10 +734,23 @@ chatRouter.patch("/:id/members/:user", async (req, res) => {
   const target = objectId.parse(req.params.user);
   const role = z.enum(["member", "admin"]).parse(req.body.role);
   if (target === req.user.id) fail(400, "Cannot change your own role");
-  await Member.updateOne(
+  const updated = await Member.updateOne(
     { conversation: conversation.id, user: target },
     { role },
   );
+  if (!updated.matchedCount) fail(404, "Member not found");
+  const targetUser = await User.findById(target).select("name").lean();
+  await GroupEvent.create({
+    conversation: conversation.id,
+    type: role === "admin" ? "promoted" : "demoted",
+    actor: req.user.id,
+    target,
+    text:
+      role === "admin"
+        ? `${req.user.name} made ${targetUser?.name || "a member"} an admin`
+        : `${req.user.name} removed ${targetUser?.name || "a member"} as admin`,
+  });
+  await broadcastConversation(conversation.id, "conversation", conversation.id);
   res.json({ success: true });
 });
 chatRouter.delete("/:id/members/:user", async (req, res) => {
@@ -529,8 +774,102 @@ chatRouter.delete("/:id/members/:user", async (req, res) => {
     (await Member.countDocuments({ conversation: conversation.id })) > 1
   )
     fail(400, "Assign another group administrator first");
+  const targetUser = await User.findById(target).select("name").lean();
   await Member.deleteOne({ conversation: conversation.id, user: target });
+  if (target === req.user.id) {
+    const leaveText = `${targetUser?.name || "A member"} left the group`;
+    await GroupEvent.create({
+      conversation: conversation.id,
+      type: "left",
+      actor: target,
+      target,
+      text: leaveText,
+    });
+    const admins = await Member.find({
+      conversation: conversation.id,
+      role: "admin",
+    })
+      .select("user")
+      .lean();
+    const adminIds = admins.map((a) => a.user);
+    if (adminIds.length) {
+      const notice = await Message.create({
+        conversation: conversation.id,
+        sender: target,
+        clientId: crypto.randomUUID(),
+        text: leaveText,
+        system: true,
+        visibleTo: adminIds,
+      });
+      const row = await presentMessage(notice, String(adminIds[0]));
+      delete row.receipts;
+      for (const adminId of adminIds) {
+        emitUser(adminId, "message", row);
+        notify(
+          adminId,
+          "group",
+          conversation.name || "Group update",
+          `/app/chats/${conversation.id}`,
+          row.text,
+        ).catch(() => {});
+      }
+    }
+  } else {
+    const removedText = `${req.user.name} removed ${targetUser?.name || "a member"}`;
+    await GroupEvent.create({
+      conversation: conversation.id,
+      type: "removed",
+      actor: req.user.id,
+      target,
+      text: removedText,
+    });
+    const notice = await Message.create({
+      conversation: conversation.id,
+      sender: req.user.id,
+      clientId: crypto.randomUUID(),
+      text: removedText,
+      system: true,
+    });
+    await Conversation.updateOne(
+      { _id: conversation.id },
+      { $max: { lastMessage: notice._id } },
+    );
+    const row = await presentMessage(notice, req.user.id);
+    delete row.receipts;
+    await broadcastConversation(conversation.id, "message", row);
+  }
+  emitUser(target, "conversation", conversation.id);
+  await broadcastConversation(conversation.id, "conversation", conversation.id);
   res.json({ success: true });
+});
+chatRouter.get("/:id/member-changes", async (req, res) => {
+  const { conversation } = await requireMember(req.user.id, req.params.id);
+  if (conversation.type !== "group") fail(400, "Group required");
+  const events = await GroupEvent.find({ conversation: conversation.id })
+    .sort({ _id: -1 })
+    .limit(100)
+    .lean();
+  const userIds = [
+    ...new Set(
+      events
+        .flatMap((event) => [event.actor, event.target])
+        .filter(Boolean)
+        .map(String),
+    ),
+  ];
+  const users = userIds.length
+    ? await User.find({ _id: { $in: userIds } })
+        .select("name username avatar")
+        .lean()
+    : [];
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  res.json(
+    events.map((event) => ({
+      ...event,
+      actorUser: byId.get(String(event.actor)) || { name: "Member" },
+      targetUser: byId.get(String(event.target)) || { name: "Member" },
+    })),
+  );
 });
 chatRouter.patch("/:id/settings", async (req, res) => {
   const { membership } = await requireMember(req.user.id, req.params.id);
@@ -541,42 +880,78 @@ chatRouter.patch("/:id/settings", async (req, res) => {
       muted: z.boolean(),
       unread: z.boolean(),
       clear: z.boolean(),
+      delete: z.boolean(),
     })
     .partial()
     .parse(req.body);
-  if (data.clear) membership.clearedAt = new Date();
+  if (data.clear || data.delete) membership.clearedAt = new Date();
+  if (data.delete) {
+    membership.deleted = true;
+    membership.pinned = false;
+    membership.archived = false;
+    membership.unread = false;
+  }
   delete data.clear;
+  delete data.delete;
   Object.assign(membership, data);
   await membership.save();
   res.json({ success: true });
 });
 chatRouter.get("/:id/shared", async (req, res) => {
   const { membership } = await requireMember(req.user.id, req.params.id);
+  const since = sinceDate(membership);
   const filter = {
     conversation: req.params.id,
+    ...visibilityFilter(req.user._id),
     deletedAt: null,
     hiddenBy: { $ne: req.user.id },
-    ...(membership.clearedAt && { createdAt: { $gt: membership.clearedAt } }),
+    ...(since && { createdAt: { $gt: since } }),
   };
   const [attachments, texts] = await Promise.all([
     Message.find({ ...filter, media: { $ne: null } })
       .sort({ _id: -1 })
-      .limit(100)
-      .populate("media", "filename mime bytes category"),
+      .limit(150)
+      .populate("media", "filename mime bytes category createdAt"),
     Message.find({ ...filter, text: { $regex: "https?://" } })
       .sort({ _id: -1 })
       .select("text")
       .limit(100),
   ]);
+  const sharedMedia = attachments
+    .map((row) => row.media)
+    .filter((item) => item && !isVoiceAttachment(item));
   const links = [
     ...new Set(
       texts.flatMap((row) => row.text.match(/https?:\/\/[^\s<>]+/g) || []),
     ),
   ].slice(0, 100);
   res.json({
-    attachments: attachments.map((row) => row.media).filter(Boolean),
+    attachments: sharedMedia,
+    photos: sharedMedia.filter((m) => m.mime?.startsWith("image/")),
+    videos: sharedMedia.filter((m) => m.mime?.startsWith("video/")),
+    docs: sharedMedia.filter(
+      (m) => !m.mime?.startsWith("image/") && !m.mime?.startsWith("video/"),
+    ),
     links,
   });
+});
+chatRouter.get("/:id/search", async (req, res) => {
+  const { membership } = await requireMember(req.user.id, req.params.id);
+  const q = z.string().trim().min(1).max(200).parse(req.query.q);
+  const since = sinceDate(membership);
+  const rows = await Message.find({
+    conversation: req.params.id,
+    ...visibilityFilter(req.user._id),
+    hiddenBy: { $ne: req.user.id },
+    deletedAt: null,
+    ...(since && { createdAt: { $gt: since } }),
+    text: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" },
+  })
+    .sort({ _id: -1 })
+    .limit(200)
+    .select("_id")
+    .lean();
+  res.json({ matches: rows.map((row) => String(row._id)) });
 });
 chatRouter.get("/:id/messages", async (req, res) => {
   const { membership, conversation } = await requireMember(
@@ -584,19 +959,32 @@ chatRouter.get("/:id/messages", async (req, res) => {
     req.params.id,
   );
   const cursor = objectId.optional().parse(req.query.before);
+  const until = objectId.optional().parse(req.query.until);
   const q = z.string().max(200).optional().parse(req.query.q);
+  const since = sinceDate(membership);
+  const idBounds =
+    cursor || (!q && until)
+      ? {
+          _id: {
+            ...(cursor && { $lt: cursor }),
+            ...(!q && until && { $gte: until }),
+          },
+        }
+      : {};
+  const limit = !q && until ? 200 : 40;
   const filter = {
     conversation: req.params.id,
+    ...visibilityFilter(req.user._id),
     hiddenBy: { $ne: req.user.id },
-    ...(cursor && { _id: { $lt: cursor } }),
-    ...(membership.clearedAt && { createdAt: { $gt: membership.clearedAt } }),
+    ...idBounds,
+    ...(since && { createdAt: { $gt: since } }),
     ...(q && {
       text: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" },
       deletedAt: null,
     }),
   };
   const [messages, calls] = await Promise.all([
-    Message.find(filter).sort({ _id: -1 }).limit(41),
+    Message.find(filter).sort({ _id: -1 }).limit(limit + 1),
     !q
       ? Call.find({
           conversation: conversation.id,
@@ -605,28 +993,40 @@ chatRouter.get("/:id/messages", async (req, res) => {
             { recipient: req.user.id },
             { participants: req.user.id },
           ],
-          ...(cursor && { _id: { $lt: cursor } }),
-          ...(membership.clearedAt && {
-            createdAt: { $gt: membership.clearedAt },
+          ...idBounds,
+          ...(since && {
+            createdAt: { $gt: since },
           }),
         })
           .sort({ _id: -1 })
-          .limit(41)
+          .limit(limit + 1)
       : [],
   ]);
   const timeline = [
     ...messages.map((row) => ({ row, kind: "message" })),
     ...calls.map((row) => ({ row, kind: "call" })),
   ].sort((a, b) => String(b.row._id).localeCompare(String(a.row._id)));
-  const hasMore = timeline.length > 40;
-  const page = timeline.slice(0, 40).reverse();
+  let hasMore = timeline.length > limit;
+  const page = timeline.slice(0, limit).reverse();
+  if (!hasMore && !q && until && page.length) {
+    const oldestId = page[0].row._id;
+    hasMore = Boolean(
+      await Message.exists({
+        conversation: req.params.id,
+        ...visibilityFilter(req.user._id),
+        hiddenBy: { $ne: req.user.id },
+        _id: { $lt: oldestId },
+        ...(since && { createdAt: { $gt: since } }),
+      }),
+    );
+  }
   res.json({
     messages: await presentMessages(
       page.filter((item) => item.kind === "message").map((item) => item.row),
       req.user.id,
     ),
     calls: page.filter((item) => item.kind === "call").map((item) => item.row),
-    nextCursor: hasMore ? page[0].row.id : null,
+    nextCursor: hasMore && page[0] ? page[0].row.id : null,
     hasMore,
   });
 });

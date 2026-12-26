@@ -206,6 +206,17 @@ api.interceptors.response.use(
   async (error) => {
     const config = error.config;
     if (
+      config &&
+      navigator.onLine &&
+      error.response?.status === 503 &&
+      /starting/i.test(error.response?.data?.error || "") &&
+      (config._startupRetries || 0) < 6
+    ) {
+      config._startupRetries = (config._startupRetries || 0) + 1;
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      return api(config);
+    }
+    if (
       error.response?.status === 401 &&
       config &&
       !config.skipRefresh &&

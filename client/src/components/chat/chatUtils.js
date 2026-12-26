@@ -46,15 +46,29 @@ export function mergeMessage(previous, next) {
     ...(previous?.receipts || []),
     ...(next.receipts || []),
   ]) {
-    const old = receipts.get(receipt.user);
-    receipts.set(receipt.user, {
+    const uid = String(receipt.user);
+    const old = receipts.get(uid);
+    receipts.set(uid, {
       ...old,
       ...receipt,
       deliveredAt: receipt.deliveredAt || old?.deliveredAt,
       readAt: receipt.readAt || old?.readAt,
     });
   }
-  return { ...previous, ...next, receipts: [...receipts.values()] };
+  const recipientCount =
+    typeof next.recipientCount === "number"
+      ? next.recipientCount
+      : previous?.recipientCount;
+  const recipientIds = Array.isArray(next.recipientIds)
+    ? next.recipientIds
+    : previous?.recipientIds;
+  return {
+    ...previous,
+    ...next,
+    ...(typeof recipientCount === "number" ? { recipientCount } : {}),
+    ...(Array.isArray(recipientIds) ? { recipientIds } : {}),
+    receipts: [...receipts.values()],
+  };
 }
 
 export function mergeMessages(previous, incoming) {

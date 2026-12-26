@@ -25,6 +25,7 @@ import {
   Mic,
   Moon,
   MoreVertical,
+  Phone,
   Pin,
   PinOff,
   Plus,
@@ -117,10 +118,11 @@ export function ChatSidebar({
   onNewChat,
   onNewGroup,
   onOpenDirect,
+  onOpenAvatar,
   openingUserId = null,
   onBulkSetting,
   onBulkMute,
-  onBulkClear,
+  onBulkDelete,
 }) {
   const navigate = useNavigate();
   const [activeOpen, setActiveOpen] = useState(false);
@@ -465,15 +467,15 @@ export function ChatSidebar({
                 <button
                   type="button"
                   className="dark-circle-btn sel-icon-btn is-danger"
-                  aria-label="Clear history for selected"
-                  title="Clear history"
+                  aria-label="Delete selected chats"
+                  title="Delete chat"
                   onClick={async () => {
                     const label =
                       selectedIds.length === 1
-                        ? "Clear history for this conversation?"
-                        : `Clear history for ${selectedIds.length} conversations?`;
+                        ? "Delete this chat and clear its history from your side? They will stay in your friends list."
+                        : `Delete ${selectedIds.length} chats and clear their history from your side? Friends will stay connected.`;
                     if (!confirm(label)) return;
-                    await onBulkClear?.(selectedIds);
+                    await onBulkDelete?.(selectedIds);
                     exitSelection();
                   }}
                 >
@@ -982,7 +984,30 @@ export function ChatSidebar({
                       }
                     }}
                   >
-                    <span className={`convo-avatar-wrap ${tone}`}>
+                    <span
+                      className={`convo-avatar-wrap ${tone} ${!selectionMode && onOpenAvatar ? "is-clickable" : ""}`}
+                      role={!selectionMode && onOpenAvatar ? "button" : undefined}
+                      tabIndex={!selectionMode && onOpenAvatar ? 0 : undefined}
+                      title={!selectionMode && onOpenAvatar ? "View photo & profile" : undefined}
+                      onClick={(event) => {
+                        if (!selectionMode && onOpenAvatar) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          onOpenAvatar(row);
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          !selectionMode &&
+                          onOpenAvatar &&
+                          (event.key === "Enter" || event.key === " ")
+                        ) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          onOpenAvatar(row);
+                        }
+                      }}
+                    >
                       <Avatar person={row.peer || row} size={46} />
                       {isSelected ? (
                         <span
@@ -1007,7 +1032,24 @@ export function ChatSidebar({
                         </small>
                       </div>
                       <div className="convo-bottom">
-                        {typingByConvo[row._id] ? (
+                        {row.activeCall ? (
+                          <span className="sidebar-live-call">
+                            <span className="live-dot" aria-hidden="true" />
+                            {row.activeCall.type === "video" ? (
+                              <Video size={13} />
+                            ) : (
+                              <Phone size={13} />
+                            )}
+                            <span>
+                              {row.activeCall.type === "video"
+                                ? "Video call"
+                                : "Voice call"}{" "}
+                              ·{" "}
+                              {Math.max(1, row.activeCall.joined?.length || 1)}{" "}
+                              in call
+                            </span>
+                          </span>
+                        ) : typingByConvo[row._id] ? (
                           <span className="sidebar-typing-preview">
                             <span>
                               {row.type === "group" &&
@@ -1062,7 +1104,17 @@ export function ChatSidebar({
                           {!lastCall &&
                             row.last?.sender?._id === user._id &&
                             !row.last.deletedAt && (
-                              <MessageReceipt message={row.last} />
+                              <MessageReceipt
+                                message={row.last}
+                                isGroup={row.type === "group"}
+                                expectedRecipients={
+                                  row.type === "group"
+                                    ? typeof row.memberCount === "number"
+                                      ? Math.max(0, row.memberCount - 1)
+                                      : undefined
+                                    : 1
+                                }
+                              />
                             )}
                           {unread > 0 && (
                             <span className="unread-count">{unread}</span>

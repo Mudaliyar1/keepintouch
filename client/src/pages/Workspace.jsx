@@ -51,7 +51,7 @@ import { NotificationsList } from "../components/NotificationsDrawer";
 import { NotificationPromptModal } from "../components/NotificationPromptModal";
 import { PasswordField } from "./Auth";
 import { useData, action } from "../hooks/useData";
-import { useCalls } from "../components/Calls";
+import { useCalls } from "../components/callContext";
 import { appVersion, checkAppUpdate, applyAppUpdate } from "../services/appUpdates";
 import { playCallTone, ringtones } from "../services/callAudio";
 import {
@@ -257,8 +257,18 @@ export function Connections() {
   useEffect(() => {
     const handler = () => data.reload();
     socket.on("notification", handler);
-    return () => socket.off("notification", handler);
+    socket.on("connection", handler);
+    socket.on("conversation", handler);
+    return () => {
+      socket.off("notification", handler);
+      socket.off("connection", handler);
+      socket.off("conversation", handler);
+    };
   }, []);
+
+  useEffect(() => {
+    setOptimisticSentIds((prev) => (prev.size ? new Set() : prev));
+  }, [data.data]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -1558,6 +1568,28 @@ export function UserSettings() {
                         }
                       />
                     </span>
+                  </label>
+                  <label className="setting-row">
+                    <div>
+                      <strong>Direct messages from groups</strong>
+                      <p>
+                        Who can open a personal chat with you from a shared group.
+                      </p>
+                    </div>
+                    <select
+                      className="form-select"
+                      value={user.privacy?.groupMessages || "everyone"}
+                      onChange={(event) =>
+                        save({
+                          privacy: { groupMessages: event.target.value },
+                        })
+                      }
+                    >
+                      <option value="everyone">Anyone in shared groups</option>
+                      <option value="connections">
+                        Only after request accepted
+                      </option>
+                    </select>
                   </label>
                   {[
                     ["avatar", "Profile photo"],

@@ -4,12 +4,20 @@ import { env } from "../config.js";
 import { allowedOrigin, authenticate, objectId } from "../security.js";
 import { Member, User, Connection } from "../models.js";
 import { receipt, sendMessage, syncPendingDeliveries } from "../routes/chat.js";
-import { callEvent, callStart, disconnectCalls, notifyCallUnreachable, restoreIncomingCall } from "../routes/calls.js";
+import {
+  callEvent,
+  callStart,
+  disconnectCalls,
+  disconnectSessionCalls,
+  notifyCallUnreachable,
+  restoreIncomingCall,
+} from "../routes/calls.js";
 import {
   blocked,
   broadcastConversation,
   emitUser,
   requireMember,
+  sessionOnline,
   setRealtime,
 } from "../services/social.js";
 
@@ -114,6 +122,7 @@ export function attachSockets(server) {
       "media-state",
       "invite",
       "accept",
+      "join",
       "reject",
       "end",
       "rejoin",
@@ -134,6 +143,11 @@ export function attachSockets(server) {
     }, 15000);
     socket.on("disconnect", async () => {
       clearInterval(guard);
+      const sessionId = socket.data.auth.session.id;
+      setTimeout(() => {
+        if (!sessionOnline(sessionId))
+          disconnectSessionCalls(userId, sessionId).catch(() => {});
+      }, 25000).unref?.();
       if (io.sockets.adapter.rooms.get(`user:${userId}`)?.size) return;
       setTimeout(() => notifyCallUnreachable(userId).catch(() => {}), 750);
       await User.updateOne({ _id: userId }, { lastSeen: new Date() });
@@ -141,11 +155,11 @@ export function attachSockets(server) {
       setTimeout(() => {
         if (!io.sockets.adapter.rooms.get(`user:${userId}`)?.size)
           disconnectCalls(userId, { ringingOnly: true }).catch(() => {});
-      }, 15000).unref?.();
+      }, 12000).unref?.();
       setTimeout(() => {
         if (!io.sockets.adapter.rooms.get(`user:${userId}`)?.size)
           disconnectCalls(userId).catch(() => {});
-      }, 120000).unref?.();
+      }, 30000).unref?.();
     });
   });
   return io;

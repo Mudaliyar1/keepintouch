@@ -803,6 +803,438 @@ test(
       });
       assert.ok(unblockCall.data, JSON.stringify(unblockCall));
       await event(sb, "call:end", { id: unblockCall.data._id });
+      const [voiceMedia, videoMedia, docMedia] = await Promise.all([
+        Media.create({
+          publicId: "qa/voice",
+          resourceType: "video",
+          deliveryType: "private",
+          format: "webm",
+          filename: "voice-note.webm",
+          mime: "video/webm",
+          bytes: 1200,
+          uploader: aId,
+          conversation: id,
+          category: "voice",
+        }),
+        Media.create({
+          publicId: "qa/video",
+          resourceType: "video",
+          deliveryType: "private",
+          format: "mp4",
+          filename: "clip.mp4",
+          mime: "video/mp4",
+          bytes: 5000,
+          uploader: aId,
+          conversation: id,
+          category: "attachment",
+        }),
+        Media.create({
+          publicId: "qa/doc.pdf",
+          resourceType: "raw",
+          deliveryType: "private",
+          format: "pdf",
+          filename: "report.pdf",
+          mime: "application/pdf",
+          bytes: 2048,
+          uploader: aId,
+          conversation: id,
+          category: "attachment",
+        }),
+      ]);
+      await event(sa, "message:send", {
+        conversation: id,
+        clientId: crypto.randomUUID(),
+        text: "",
+        media: voiceMedia.id,
+      });
+      await event(sa, "message:send", {
+        conversation: id,
+        clientId: crypto.randomUUID(),
+        text: "",
+        media: videoMedia.id,
+      });
+      await event(sa, "message:send", {
+        conversation: id,
+        clientId: crypto.randomUUID(),
+        text: "See https://example.com/docs",
+        media: docMedia.id,
+      });
+      const sharedRes = await req("get", `/chat/${id}/shared`, undefined, aToken);
+      assert.equal(sharedRes.status, 200);
+      assert.equal(
+        sharedRes.data.attachments.some((item) => item.category === "voice"),
+        false,
+      );
+      assert.ok(sharedRes.data.videos.some((item) => item.filename === "clip.mp4"));
+      assert.ok(sharedRes.data.docs.some((item) => item.filename === "report.pdf"));
+      assert.ok(sharedRes.data.links.includes("https://example.com/docs"));
+      const searchMatchRes = await req(
+        "get",
+        `/chat/${id}/search?q=After%20unblock`,
+        undefined,
+        aToken,
+      );
+      assert.equal(searchMatchRes.status, 200);
+      assert.equal(searchMatchRes.data.matches.length, 1);
+      const searchMissRes = await req(
+        "get",
+        `/chat/${id}/search?q=NoSuchPhraseAnywhere999`,
+        undefined,
+        aToken,
+      );
+      assert.equal(searchMissRes.status, 200);
+      assert.equal(searchMissRes.data.matches.length, 0);
+      const untilRes = await req(
+        "get",
+        `/chat/${id}/messages?until=${searchMatchRes.data.matches[0]}`,
+        undefined,
+        aToken,
+      );
+      assert.equal(untilRes.status, 200);
+      assert.ok(
+        untilRes.data.messages.some(
+          (m) => m._id === searchMatchRes.data.matches[0],
+        ),
+      );
+      const dave = account("Dave", "+12025550126");
+      await req("post", "/auth/register", dave);
+      const dLogin = await req("post", "/auth/verify", {
+        email: dave.email,
+        code: codes.get(dave.email),
+      });
+      const dToken = dLogin.data.accessToken;
+      const dId = dLogin.data.user._id;
+      assert.equal(
+        (await req("post", "/users/connections", { user: dId }, aToken)).status,
+        200,
+      );
+      const dConns = await req("get", "/users/connections", undefined, dToken);
+      assert.equal(
+        (
+          await req(
+            "patch",
+            `/users/connections/${dConns.data[0]._id}`,
+            { action: "accept" },
+            dToken,
+          )
+        ).status,
+        200,
+      );
+      const groupRes = await req(
+        "post",
+        "/chat/groups",
+        { name: "Team Call", members: [bId, dId] },
+        aToken,
+      );
+      assert.equal(groupRes.status, 201);
+      const gId = groupRes.data._id;
+      // Group read receipts: recipientCount equals other members (2) and requires all to read
+      const gMsgRes = await req(
+        "post",
+        "/chat/messages",
+        {
+          conversation: gId,
+          clientId: crypto.randomUUID(),
+          text: "Group receipt check",
+        },
+        aToken,
+      );
+      assert.equal(gMsgRes.status, 201);
+      assert.equal(gMsgRes.data.recipientCount, 2);
+      assert.deepEqual(gMsgRes.data.recipientIds?.slice().sort(), [bId, dId].sort());
+      assert.equal(
+        (await req("post", `/chat/${gId}/read`, { messages: [gMsgRes.data._id] }, bToken)).status,
+        200,
+      );
+      const aPartialConvs = await req("get", "/chat/conversations", undefined, aToken);
+      const aPartialGroup = aPartialConvs.data.find((row) => row._id === gId);
+      assert.equal(aPartialGroup?.memberCount, 3);
+      assert.equal(aPartialGroup?.last?.recipientCount, 2);
+      assert.equal(
+        (aPartialGroup?.last?.receipts || []).filter((r) => r.readAt).length,
+        1,
+      );
+      assert.equal(
+        (await req("post", `/chat/${gId}/read`, { messages: [gMsgRes.data._id] }, dToken)).status,
+        200,
+      );
+      const aFullConvs = await req("get", "/chat/conversations", undefined, aToken);
+      const aFullGroup = aFullConvs.data.find((row) => row._id === gId);
+      assert.equal(
+        (aFullGroup?.last?.receipts || []).filter((r) => r.readAt).length,
+        2,
+      );
+      // Group call start + pickup + targeted offer/answer + same-caller restart without User is busy
+      const bGroupIncoming = new Promise((resolve) => sb.once("call:incoming", resolve));
+      const aGroupAccepted = new Promise((resolve) => sa.once("call:accepted", resolve));
+      const groupCall = await event(sa, "call:start", {
+        conversation: gId,
+        type: "video",
+      });
+      assert.ok(groupCall.data);
+      assert.equal(groupCall.data.group, true);
+      assert.equal((await bGroupIncoming).conversationName, "Team Call");
+      const bAcceptRes = await event(sb, "call:accept", { id: groupCall.data._id });
+      assert.equal(bAcceptRes.error, undefined);
+      const acceptedPayload = await aGroupAccepted;
+      assert.equal(acceptedPayload.acceptedBy, bId);
+      assert.ok(acceptedPayload.joined.includes(bId));
+      const bOfferWait = new Promise((resolve) => sb.once("call:offer", resolve));
+      const offerRes = await event(sa, "call:offer", {
+        id: groupCall.data._id,
+        target: bId,
+        signal: { type: "offer", sdp: "v=0" },
+      });
+      assert.equal(offerRes.error, undefined, JSON.stringify(offerRes));
+      assert.equal((await bOfferWait).from, aId);
+      // Third group member sees activeCall on conversations list and can join via call:join
+      const dConvs = await req("get", "/chat/conversations", undefined, dToken);
+      const dGroupConv = dConvs.data.find((row) => row._id === gId);
+      assert.equal(dGroupConv?.activeCall?._id, groupCall.data._id);
+      const sd = await socket(dToken);
+      const aJoinedDave = new Promise((resolve) => sa.once("call:participant-joined", resolve));
+      const dJoinRes = await event(sd, "call:join", { id: groupCall.data._id });
+      assert.equal(dJoinRes.error, undefined, JSON.stringify(dJoinRes));
+      assert.ok(dJoinRes.data.joined.includes(dId));
+      assert.equal((await aJoinedDave).user, dId);
+      // Main caller leaves while Bob and Dave remain in the group call + screen share state relays
+      await event(sa, "call:end", { id: groupCall.data._id });
+      const dScreenWait = new Promise((resolve) => sd.once("call:media-state", resolve));
+      const bScreenRes = await event(sb, "call:media-state", { id: groupCall.data._id, screen: true });
+      assert.equal(bScreenRes.error, undefined);
+      assert.equal((await dScreenWait).screen, true);
+      // Duplicate call start on a group with an active call is blocked
+      const dupGroupCall = await event(sa, "call:start", { conversation: gId, type: "voice" });
+      assert.equal(dupGroupCall.status, 409);
+      // Re-inviting a member who left emits status "ringing" and does not auto-join them
+      const aReinviteWait = new Promise((resolve) => sa.once("call:incoming", resolve));
+      const reinviteRes = await event(sb, "call:invite", { id: groupCall.data._id, target: aId });
+      assert.equal(reinviteRes.error, undefined);
+      const aIncoming = await aReinviteWait;
+      assert.equal(aIncoming.status, "ringing");
+      assert.ok(!(reinviteRes.data.joined || []).includes(aId));
+      await event(sa, "call:reject", { id: groupCall.data._id });
+      // When all other joined members leave and no manual ring remains, the last member's call ends automatically
+      const bAutoEndWait = new Promise((resolve) => sb.once("call:end", resolve));
+      await event(sd, "call:end", { id: groupCall.data._id });
+      const autoEnded = await bAutoEndWait;
+      assert.equal(autoEnded._id, groupCall.data._id);
+      // Real-time connection rejection notifies requester immediately
+      const daveReqBob = await req("post", "/users/connections", { user: bId }, dToken);
+      assert.equal(daveReqBob.status, 200);
+      const bobConns = await req("get", "/users/connections", undefined, bToken);
+      const pendingFromDave = bobConns.data.find((c) => c.user?._id === dId && c.state === "pending");
+      assert.ok(pendingFromDave);
+      const daveRejectedNotice = new Promise((resolve) => sd.once("connection", resolve));
+      assert.equal(
+        (await req("patch", `/users/connections/${pendingFromDave._id}`, { action: "reject" }, bToken)).status,
+        200,
+      );
+      assert.equal((await daveRejectedNotice).action, "reject");
+      sd.disconnect();
+      // Shared-group DM privacy: non-connected co-members can DM by default, blocked when set to "connections"
+      const bCardDave = await req("get", `/users/card/${dId}`, undefined, bToken);
+      assert.equal(bCardDave.status, 200);
+      assert.equal(bCardDave.data.sharedGroup, true);
+      assert.equal(bCardDave.data.canMessage, true);
+      const groupDmRes = await req("post", "/chat/direct", { user: dId }, bToken);
+      assert.equal(groupDmRes.status, 200);
+      const groupDmSend = await req(
+        "post",
+        "/chat/messages",
+        {
+          conversation: groupDmRes.data._id,
+          clientId: crypto.randomUUID(),
+          text: "Hi from shared group",
+        },
+        bToken,
+      );
+      assert.equal(groupDmSend.status, 201);
+      assert.equal(
+        (
+          await req(
+            "patch",
+            "/users/me",
+            { privacy: { groupMessages: "connections" } },
+            dToken,
+          )
+        ).status,
+        200,
+      );
+      const bCardRestricted = await req("get", `/users/card/${dId}`, undefined, bToken);
+      assert.equal(bCardRestricted.data.canMessage, false);
+      assert.equal(
+        (
+          await req(
+            "post",
+            "/chat/messages",
+            {
+              conversation: groupDmRes.data._id,
+              clientId: crypto.randomUUID(),
+              text: "Blocked without request",
+            },
+            bToken,
+          )
+        ).status,
+        403,
+      );
+      // 1:1 answered call allows recipient-initiated renegotiation (e.g., screen share in voice call)
+      const directVoiceCall = await event(sa, "call:start", {
+        conversation: id,
+        type: "voice",
+      });
+      assert.ok(directVoiceCall.data);
+      const saAcceptedDirect = new Promise((resolve) => sa.once("call:accepted", resolve));
+      assert.equal(
+        (await event(sb, "call:accept", { id: directVoiceCall.data._id })).error,
+        undefined,
+      );
+      await saAcceptedDirect;
+      const saGotOffer = new Promise((resolve) => sa.once("call:offer", resolve));
+      const sbRenegOffer = await event(sb, "call:offer", {
+        id: directVoiceCall.data._id,
+        signal: { type: "offer", sdp: "v=0" },
+      });
+      assert.equal(sbRenegOffer.error, undefined, JSON.stringify(sbRenegOffer));
+      assert.equal((await saGotOffer).from, bId);
+      const sbGotAnswer = new Promise((resolve) => sb.once("call:answer", resolve));
+      const saRenegAnswer = await event(sa, "call:answer", {
+        id: directVoiceCall.data._id,
+        signal: { type: "answer", sdp: "v=0" },
+      });
+      assert.equal(saRenegAnswer.error, undefined, JSON.stringify(saRenegAnswer));
+      assert.equal((await sbGotAnswer).from, aId);
+      await event(sa, "call:end", { id: directVoiceCall.data._id });
+      // Caller restarting an unanswered ringing call should clear old ringing instead of "User is busy"
+      const ringFirst = await event(sa, "call:start", {
+        conversation: id,
+        type: "voice",
+      });
+      assert.ok(ringFirst.data);
+      const ringSecond = await event(sa, "call:start", {
+        conversation: id,
+        type: "voice",
+      });
+      assert.ok(ringSecond.data, JSON.stringify(ringSecond));
+      await event(sa, "call:end", { id: ringSecond.data._id });
+      // Admin promotes and demotes Bob
+      assert.equal(
+        (await req("patch", `/chat/${gId}/members/${bId}`, { role: "admin" }, aToken)).status,
+        200,
+      );
+      let gMembers = await req("get", `/chat/${gId}/members`, undefined, aToken);
+      assert.equal(gMembers.data.find((m) => m.user._id === bId).role, "admin");
+      assert.equal(
+        (await req("patch", `/chat/${gId}/members/${bId}`, { role: "member" }, aToken)).status,
+        200,
+      );
+      gMembers = await req("get", `/chat/${gId}/members`, undefined, aToken);
+      assert.equal(gMembers.data.find((m) => m.user._id === bId).role, "member");
+      // Dave leaves: only group admins see the system leave notice in chat
+      const leaveRes = await req("delete", `/chat/${gId}/members/${dId}`, undefined, dToken);
+      assert.equal(leaveRes.status, 200);
+      const adminGroupMsgs = await req("get", `/chat/${gId}/messages`, undefined, aToken);
+      assert.ok(
+        adminGroupMsgs.data.messages.some(
+          (m) => m.system && m.text.includes("left the group"),
+        ),
+      );
+      const memberGroupMsgs = await req("get", `/chat/${gId}/messages`, undefined, bToken);
+      assert.equal(
+        memberGroupMsgs.data.messages.some(
+          (m) => m.system && m.text.includes("left the group"),
+        ),
+        false,
+      );
+      // Regular member cannot add when permissions.add === "admins"
+      assert.equal(
+        (await req("post", `/chat/${gId}/members`, { users: [dId] }, bToken)).status,
+        403,
+      );
+      // Admin adds Dave back with { users: [dId] } then removes Dave -> all members see removal in chat
+      assert.equal(
+        (await req("post", `/chat/${gId}/members`, { users: [dId] }, aToken)).status,
+        200,
+      );
+      assert.equal(
+        (await req("delete", `/chat/${gId}/members/${dId}`, undefined, aToken)).status,
+        200,
+      );
+      const afterKickMemberMsgs = await req("get", `/chat/${gId}/messages`, undefined, bToken);
+      assert.ok(
+        afterKickMemberMsgs.data.messages.some(
+          (m) => m.system && m.text.includes("removed"),
+        ),
+      );
+      // Member changes history endpoint works for any group member
+      const changesRes = await req("get", `/chat/${gId}/member-changes`, undefined, bToken);
+      assert.equal(changesRes.status, 200);
+      assert.ok(changesRes.data.some((item) => item.type === "left"));
+      assert.ok(changesRes.data.some((item) => item.type === "removed"));
+      // Send a message + attachment while Dave is not in the group, then test shareHistory false vs true
+      const groupMedia = await Media.create({
+        publicId: "qa/group-photo",
+        resourceType: "image",
+        deliveryType: "private",
+        format: "png",
+        filename: "group-photo.png",
+        mime: "image/png",
+        bytes: 100,
+        uploader: aId,
+        conversation: gId,
+        category: "attachment",
+      });
+      await event(sa, "message:send", {
+        conversation: gId,
+        clientId: crypto.randomUUID(),
+        text: "Before Dave joined",
+        media: groupMedia.id,
+      });
+      assert.equal(
+        (await req("post", `/chat/${gId}/members`, { users: [dId], shareHistory: false }, aToken)).status,
+        200,
+      );
+      const dMsgsNoHistory = await req("get", `/chat/${gId}/messages`, undefined, dToken);
+      assert.equal(
+        dMsgsNoHistory.data.messages.some((m) => m.text === "Before Dave joined"),
+        false,
+      );
+      assert.equal(
+        (await req("get", `/media/${groupMedia.id}`, undefined, dToken)).status,
+        403,
+      );
+      await req("delete", `/chat/${gId}/members/${dId}`, undefined, aToken);
+      assert.equal(
+        (await req("post", `/chat/${gId}/members`, { users: [dId], shareHistory: true }, aToken)).status,
+        200,
+      );
+      const dMsgsWithHistory = await req("get", `/chat/${gId}/messages`, undefined, dToken);
+      assert.ok(
+        dMsgsWithHistory.data.messages.some((m) => m.text === "Before Dave joined"),
+      );
+      assert.equal(
+        (await req("get", `/media/${groupMedia.id}`, undefined, dToken)).status,
+        200,
+      );
+      // Delete chat from Recent Chat: removes conversation + history from caller's side, keeps friend & peer history
+      assert.equal(
+        (await req("patch", `/chat/${id}/settings`, { delete: true }, aToken)).status,
+        200,
+      );
+      const aAfterDelete = await req("get", "/chat/conversations", undefined, aToken);
+      assert.equal(aAfterDelete.data.some((c) => c._id === id), false);
+      const aFriendsAfterDelete = await req("get", "/users/connections", undefined, aToken);
+      assert.ok(aFriendsAfterDelete.data.some((c) => c.user?._id === bId && c.state === "accepted"));
+      const bMsgsUntouched = await req("get", `/chat/${id}/messages`, undefined, bToken);
+      assert.ok(bMsgsUntouched.data.messages.length > 0);
+      assert.equal(
+        (await req("post", "/chat/direct", { user: bId }, aToken)).status,
+        200,
+      );
+      const aReopenedConvs = await req("get", "/chat/conversations", undefined, aToken);
+      assert.ok(aReopenedConvs.data.some((c) => c._id === id));
+      const aReopenedMsgs = await req("get", `/chat/${id}/messages`, undefined, aToken);
+      assert.equal(aReopenedMsgs.data.messages.length, 0);
       assert.equal(
         (await req("post", "/auth/forgot", { email: bob.email })).status,
         200,

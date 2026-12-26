@@ -4,6 +4,8 @@ import { useSelector } from "react-redux";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Forward,
   Info,
@@ -24,7 +26,7 @@ import {
   readClearedNotificationsAt,
   readDismissedNotificationIds,
 } from "../components/NotificationsDrawer";
-import { useCalls } from "../components/Calls";
+import { useCalls } from "../components/callContext";
 import { useData, action } from "../hooks/useData";
 import {
   addLocalNotification,
@@ -47,6 +49,7 @@ import { VideoLightbox } from "../components/chat/VideoLightbox";
 import { DocumentLightbox } from "../components/chat/DocumentLightbox";
 import {
   formatMessagePreview,
+  formatMuteTooltip,
   isConversationMuted,
   mergeMessage,
   mergeMessages,
@@ -84,12 +87,20 @@ export function Chats({ groupsOnly = false }) {
   const [actionPending, setActionPending] = useState(false);
   const [openingUserId, setOpeningUserId] = useState(null);
   const [details, setDetails] = useState(false);
+  const [infoNotice, setInfoNotice] = useState("");
+  const infoNoticeTimer = useRef(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [file, setFile] = useState(null);
   const [progress, setProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [messageQuery, setMessageQuery] = useState("");
+  const [activeSearch, setActiveSearch] = useState("");
+  const [searchMatches, setSearchMatches] = useState([]);
+  const [searchIndex, setSearchIndex] = useState(-1);
+  const [searchingChat, setSearchingChat] = useState(false);
+  const [searchNotFound, setSearchNotFound] = useState(false);
+  const searchReqRef = useRef(null);
   const [selected, setSelected] = useState([]);
   const [selMenuOpen, setSelMenuOpen] = useState(false);
   const selMenuRef = useRef(null);
@@ -111,6 +122,10 @@ export function Chats({ groupsOnly = false }) {
   const listingsRef = useRef([]);
   const connectionsRef = useRef([]);
   const groupMembersRef = useRef([]);
+  const groupMembersReloadRef = useRef(null);
+  const sharedReloadRef = useRef(null);
+  const detailsRef = useRef(false);
+  const modalRef = useRef(null);
   const historyRequest = useRef(null);
   const appliedSearch = useRef("");
   const readIds = useRef(new Set());
@@ -129,7 +144,10 @@ export function Chats({ groupsOnly = false }) {
     ? connections.data.find((row) => row.user?._id === conversation.peer._id)
     : null;
   const directDisconnected =
-    conversation?.type === "direct" && conversation.connected === false;
+    conversation?.type === "direct" &&
+    (conversation.canMessage === false ||
+      (conversation.canMessage === undefined &&
+        conversation.connected === false));
   const groupMembers = useData(
     id && conversation?.type === "group" ? `/chat/${id}/members` : null,
   );
@@ -162,6 +180,27 @@ export function Chats({ groupsOnly = false }) {
 
   listingsRef.current = listings.data;
   connectionsRef.current = connections.data;
+  groupMembersRef.current = groupMembers.data;
+  groupMembersReloadRef.current = groupMembers.reload;
+  sharedReloadRef.current = shared.reload;
+  detailsRef.current = details;
+  modalRef.current = modal;
+
+  const showInfoNotice = (text) => {
+    clearTimeout(infoNoticeTimer.current);
+    setInfoNotice(text);
+    infoNoticeTimer.current = setTimeout(() => setInfoNotice(""), 5000);
+  };
+
+  useEffect(() => {
+    if (!details) {
+      clearTimeout(infoNoticeTimer.current);
+      setInfoNotice("");
+    } else if (id) {
+      sharedReloadRef.current?.();
+      groupMembersReloadRef.current?.();
+    }
+  }, [details, id]);
   groupMembersRef.current = groupMembers.data;
 
   // Auto-expire timed conversation mutes on mount, every 30s, on tab refocus, and on expiry events
@@ -407,6 +446,12 @@ export function Chats({ groupsOnly = false }) {
     setFile(null);
     setSelected([]);
     setMessageQuery("");
+    setActiveSearch("");
+    setSearchMatches([]);
+    setSearchIndex(-1);
+    setSearchingChat(false);
+    setSearchNotFound(false);
+    searchReqRef.current?.abort();
     setSearchOpen(false);
     setDetails(false);
     setMessages([]);
@@ -523,6 +568,7 @@ export function Chats({ groupsOnly = false }) {
       }
       updateMessages((old) => mergeMessages(old, [message]));
       markRead([message]);
+      if (detailsRef.current) sharedReloadRef.current?.();
     };
     const changed = (message) => {
       if (message?._id) {
@@ -614,12 +660,14 @@ export function Chats({ groupsOnly = false }) {
       }
 
       listings.reload();
-      if (message.conversation === id)
+      if (message.conversation === id) {
         updateMessages((old) =>
           old.map((row) =>
             row._id === message._id ? mergeMessage(row, message) : row,
           ),
         );
+        if (detailsRef.current) sharedReloadRef.current?.();
+      }
     };
     const receipt = (row) => {
       updateMessages((old) =>
@@ -670,10 +718,12 @@ export function Chats({ groupsOnly = false }) {
       if (!appliedSearch.current) load(undefined, "", true);
     };
     const hidden = (row) => {
-      if (row.conversation === id)
+      if (row.conversation === id) {
         updateMessages((old) =>
           old.filter((message) => message._id !== row._id),
         );
+        if (detailsRef.current) sharedReloadRef.current?.();
+      }
       listings.reload();
     };
     const callChanged = (row) => {
@@ -695,6 +745,18 @@ export function Chats({ groupsOnly = false }) {
       conversation: () => {
         listings.reload();
         connections.reload();
+        groupMembersReloadRef.current?.();
+        sharedReloadRef.current?.();
+        if (id && !appliedSearch.current) load(undefined, "", true);
+        if (modalRef.current?.type === "memberChanges" && id) {
+          request("get", `/chat/${id}/member-changes`)
+            .then((events) =>
+              setModal((old) =>
+                old?.type === "memberChanges" ? { ...old, events } : old,
+              ),
+            )
+            .catch(() => {});
+        }
       },
       connect: sync,
       notification: () => {
@@ -748,25 +810,109 @@ export function Chats({ groupsOnly = false }) {
     }
   }
 
+  async function jumpToSearchMatch(targetId) {
+    if (!targetId || !id) return;
+    stickToBottomRef.current = false;
+    setShowScrollBottom(true);
+    const alreadyLoaded = messageRef.current.some((row) => row._id === targetId);
+    if (!alreadyLoaded) {
+      const oldestLoadedId = messageRef.current[0]?._id;
+      try {
+        const data = await request("get", `/chat/${id}/messages`, null, {
+          params: {
+            ...(oldestLoadedId && { before: oldestLoadedId }),
+            until: targetId,
+          },
+        });
+        if (current.current !== id) return;
+        updateMessages((old) => mergeMessages(old, data.messages || []));
+        setCallHistory((old) => [
+          ...new Map(
+            [...old, ...(data.calls || [])].map((call) => [call._id, call]),
+          ).values(),
+        ]);
+        setCursor(data.nextCursor || null);
+        setMore(Boolean(data.hasMore));
+        requestAnimationFrame(() => {
+          setTimeout(() => handleJumpToMessage(targetId), 30);
+        });
+        return;
+      } catch (err) {
+        showError(err);
+        return;
+      }
+    }
+    handleJumpToMessage(targetId);
+  }
+
+  function stepSearch(delta) {
+    if (!searchMatches.length) return;
+    const base = searchIndex < 0 ? 0 : searchIndex;
+    const nextIdx = Math.max(
+      0,
+      Math.min(searchMatches.length - 1, base + delta),
+    );
+    setSearchIndex(nextIdx);
+    jumpToSearchMatch(searchMatches[nextIdx]);
+  }
+
   function handleSearchChange(value) {
     setMessageQuery(value);
+    const trimmed = value.trim();
+    setActiveSearch(trimmed);
     clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(() => {
-      const next = value.trim();
-      if (next !== appliedSearch.current) {
-        appliedSearch.current = next;
-        load(undefined, next, false, true);
+    searchReqRef.current?.abort();
+    if (!trimmed) {
+      setSearchMatches([]);
+      setSearchIndex(-1);
+      setSearchingChat(false);
+      setSearchNotFound(false);
+      return;
+    }
+    setSearchingChat(true);
+    setSearchNotFound(false);
+    const targetConversation = id;
+    searchTimer.current = setTimeout(async () => {
+      const controller = new AbortController();
+      searchReqRef.current = controller;
+      try {
+        const res = await request("get", `/chat/${targetConversation}/search`, null, {
+          params: { q: trimmed },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || current.current !== targetConversation)
+          return;
+        const matches = Array.isArray(res?.matches) ? res.matches : [];
+        setSearchMatches(matches);
+        if (!matches.length) {
+          setSearchIndex(-1);
+          setSearchNotFound(true);
+        } else {
+          setSearchNotFound(false);
+          setSearchIndex(0);
+          jumpToSearchMatch(matches[0]);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) showError(err);
+      } finally {
+        if (searchReqRef.current === controller) {
+          searchReqRef.current = null;
+          setSearchingChat(false);
+        }
       }
-    }, 280);
+    }, 240);
   }
 
   function clearSearch() {
     clearTimeout(searchTimer.current);
+    searchReqRef.current?.abort();
     setMessageQuery("");
-    if (appliedSearch.current) {
-      appliedSearch.current = "";
-      load(undefined, "", false, true);
-    }
+    setActiveSearch("");
+    setSearchMatches([]);
+    setSearchIndex(-1);
+    setSearchingChat(false);
+    setSearchNotFound(false);
+    appliedSearch.current = "";
   }
 
   async function sendPayload(payload) {
@@ -1146,6 +1292,47 @@ export function Chats({ groupsOnly = false }) {
     }
   }
 
+  async function applyMute(ids, { muted, until, label }) {
+    try {
+      for (const convoId of ids) {
+        setConversationMuteUntil(convoId, muted ? until : null);
+      }
+      await Promise.all(
+        ids.map((convoId) =>
+          request("patch", `/chat/${convoId}/settings`, {
+            muted,
+            mutedUntil:
+              muted && typeof until === "number"
+                ? new Date(until).toISOString()
+                : null,
+          }),
+        ),
+      );
+      await listings.reload();
+      if (!muted) {
+        store.dispatch(
+          toast(
+            ids.length > 1
+              ? `Notifications unmuted for ${ids.length} chats`
+              : "Notifications unmuted",
+          ),
+        );
+      } else {
+        const suffix =
+          label === "Always" ? "always" : `for ${label.toLowerCase()}`;
+        store.dispatch(
+          toast(
+            ids.length > 1
+              ? `Muted ${ids.length} chats ${suffix}`
+              : `Muted ${suffix}`,
+          ),
+        );
+      }
+    } catch (err) {
+      showError(err);
+    }
+  }
+
   const archivedCount = listings.data.filter(
     (row) => (!groupsOnly || row.type === "group") && row.settings.archived,
   ).length;
@@ -1173,6 +1360,36 @@ export function Chats({ groupsOnly = false }) {
     : conversation?.peer?.availability
       ? conversation.peer.availability
       : conversation?.description || "Group conversation";
+
+  async function openAvatarPreview(target) {
+    if (!target) return;
+    if (target.avatar) {
+      try {
+        const data = await request("get", `/media/${target.avatar}`);
+        setLightboxImage({
+          url: data.url,
+          filename: target.name || "Profile photo",
+          sender: target.name || "Profile photo",
+          mediaId: target.avatar,
+        });
+      } catch (err) {
+        showError(err);
+      }
+    }
+  }
+
+  function handleOpenGroupProfile(sender) {
+    if (!sender?._id) return;
+    const memberRow = groupMembers.data.find(
+      (m) => String(m.user?._id || "") === String(sender._id),
+    );
+    setModal({
+      type: "profile",
+      kind: "user",
+      person: memberRow?.user || sender,
+      role: memberRow?.role,
+    });
+  }
 
   function handleJumpToMessage(messageId) {
     if (!messageId) return;
@@ -1233,6 +1450,13 @@ export function Chats({ groupsOnly = false }) {
         onNewChat={() => setModal({ type: groupsOnly ? "group" : "new" })}
         onNewGroup={() => setModal({ type: "group" })}
         onOpenDirect={startDirect}
+        onOpenAvatar={(row) => {
+          if (row.type === "group") {
+            setModal({ type: "profile", kind: "group", conversation: row });
+          } else if (row.peer) {
+            setModal({ type: "profile", kind: "user", person: row.peer });
+          }
+        }}
         openingUserId={openingUserId}
         onBulkSetting={async (ids, payload) => {
           try {
@@ -1269,63 +1493,27 @@ export function Chats({ groupsOnly = false }) {
             showError(err);
           }
         }}
-        onBulkMute={async (ids, { muted, until, label }) => {
-          try {
-            for (const convoId of ids) {
-              setConversationMuteUntil(convoId, muted ? until : null);
-            }
-            await Promise.all(
-              ids.map((convoId) =>
-                request("patch", `/chat/${convoId}/settings`, {
-                  muted,
-                  mutedUntil:
-                    muted && typeof until === "number"
-                      ? new Date(until).toISOString()
-                      : null,
-                }),
-              ),
-            );
-            await listings.reload();
-            if (!muted) {
-              store.dispatch(
-                toast(
-                  ids.length > 1
-                    ? `Notifications unmuted for ${ids.length} chats`
-                    : "Notifications unmuted",
-                ),
-              );
-            } else {
-              const suffix =
-                label === "Always" ? "always" : `for ${label.toLowerCase()}`;
-              store.dispatch(
-                toast(
-                  ids.length > 1
-                    ? `Muted ${ids.length} chats ${suffix}`
-                    : `Muted ${suffix}`,
-                ),
-              );
-            }
-          } catch (err) {
-            showError(err);
-          }
-        }}
-        onBulkClear={async (ids) => {
+        onBulkMute={applyMute}
+        onBulkDelete={async (ids) => {
           try {
             await Promise.all(
               ids.map((convoId) =>
-                request("patch", `/chat/${convoId}/settings`, { clear: true }),
+                request("patch", `/chat/${convoId}/settings`, { delete: true }),
               ),
             );
             if (id && ids.includes(id)) {
               clearSearch();
-              load(undefined, "", false, true);
+              navigate("/app/chats");
             }
+            listings.setData((rows) =>
+              rows.filter((row) => !ids.includes(row._id)),
+            );
             await listings.reload();
             store.dispatch(
               toast(
                 ids.length > 1
-                  ? `Cleared history for ${ids.length} chats`
-                  : "History cleared",
+                  ? `Deleted ${ids.length} chats`
+                  : "Chat deleted from your list",
               ),
             );
           } catch (err) {
@@ -1647,34 +1835,55 @@ export function Chats({ groupsOnly = false }) {
                       >
                         <Search size={17} />
                       </button>
-                      {conversation.type === "direct" && (
-                        <>
-                          <button
-                            type="button"
-                            className="dark-circle-btn"
-                            disabled={directDisconnected}
-                            onClick={() =>
-                              calls.start(id, "voice", conversation.peer)
-                            }
-                            aria-label="Voice call"
-                            title="Voice call"
-                          >
-                            <Phone size={17} />
-                          </button>
-                          <button
-                            type="button"
-                            className="dark-circle-btn"
-                            disabled={directDisconnected}
-                            onClick={() =>
-                              calls.start(id, "video", conversation.peer)
-                            }
-                            aria-label="Video call"
-                            title="Video call"
-                          >
-                            <Video size={17} />
-                          </button>
-                        </>
-                      )}
+                      {["direct", "group"].includes(conversation.type) && (() => {
+                        const callDisabled =
+                          conversation.type === "direct"
+                            ? directDisconnected
+                            : Boolean(conversation.activeCall) ||
+                              (conversation.permissions?.send === "admins" &&
+                                conversation.settings?.role !== "admin");
+                        const callPeer =
+                          conversation.type === "group"
+                            ? {
+                                _id: conversation._id,
+                                name: conversation.name,
+                                avatar: conversation.avatar,
+                                group: true,
+                              }
+                            : conversation.peer;
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              className="dark-circle-btn"
+                              disabled={callDisabled}
+                              onClick={() => calls.start(id, "voice", callPeer)}
+                              aria-label="Voice call"
+                              title={
+                                conversation.activeCall
+                                  ? "Call already in progress — tap Join"
+                                  : "Voice call"
+                              }
+                            >
+                              <Phone size={17} />
+                            </button>
+                            <button
+                              type="button"
+                              className="dark-circle-btn"
+                              disabled={callDisabled}
+                              onClick={() => calls.start(id, "video", callPeer)}
+                              aria-label="Video call"
+                              title={
+                                conversation.activeCall
+                                  ? "Call already in progress — tap Join"
+                                  : "Video call"
+                              }
+                            >
+                              <Video size={17} />
+                            </button>
+                          </>
+                        );
+                      })()}
                     </div>
                   </motion.div>
                 )}
@@ -1701,11 +1910,51 @@ export function Chats({ groupsOnly = false }) {
                           if (event.key === "Escape") {
                             clearSearch();
                             setSearchOpen(false);
+                          } else if (event.key === "Enter" && searchMatches.length) {
+                            event.preventDefault();
+                            stepSearch(event.shiftKey ? -1 : 1);
                           }
                         }}
                         placeholder="Search in this conversation…"
                         aria-label="Search messages in conversation"
                       />
+                      {messageQuery.trim() && (
+                        <>
+                          {searchingChat ? (
+                            <span className="header-search-status">…</span>
+                          ) : searchNotFound ? (
+                            <span className="header-search-status is-empty">
+                              Not found
+                            </span>
+                          ) : searchMatches.length > 0 ? (
+                            <>
+                              <span className="header-search-status">
+                                {searchIndex + 1}/{searchMatches.length}
+                              </span>
+                              <button
+                                type="button"
+                                className="header-search-nav"
+                                disabled={searchIndex >= searchMatches.length - 1}
+                                onClick={() => stepSearch(1)}
+                                aria-label="Older match"
+                                title="Previous match"
+                              >
+                                <ChevronUp size={15} />
+                              </button>
+                              <button
+                                type="button"
+                                className="header-search-nav"
+                                disabled={searchIndex <= 0}
+                                onClick={() => stepSearch(-1)}
+                                aria-label="Newer match"
+                                title="Next match"
+                              >
+                                <ChevronDown size={15} />
+                              </button>
+                            </>
+                          ) : null}
+                        </>
+                      )}
                       {messageQuery && (
                         <button
                           type="button"
@@ -1720,6 +1969,45 @@ export function Chats({ groupsOnly = false }) {
                   </motion.div>
                 )}
               </AnimatePresence>
+              {conversation.type === "group" && conversation.activeCall && (
+                <div className="live-call-banner" role="region" aria-label="Ongoing group call">
+                  <div className="live-call-banner-info">
+                    <span className="live-call-banner-icon" aria-hidden="true">
+                      {conversation.activeCall.type === "video" ? (
+                        <Video size={15} />
+                      ) : (
+                        <Phone size={15} />
+                      )}
+                    </span>
+                    <div className="live-call-banner-copy">
+                      <strong>
+                        {conversation.activeCall.type === "video"
+                          ? "Video call in progress"
+                          : "Voice call in progress"}
+                      </strong>
+                      <small>
+                        {Math.max(1, conversation.activeCall.joined?.length || 1)}{" "}
+                        {(conversation.activeCall.joined?.length || 1) === 1
+                          ? "participant"
+                          : "participants"}
+                      </small>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="live-call-join-btn"
+                    onClick={() =>
+                      calls.currentId === conversation.activeCall._id
+                        ? calls.open()
+                        : calls.join(conversation.activeCall, conversation)
+                    }
+                  >
+                    {calls.currentId === conversation.activeCall._id
+                      ? "Return to call"
+                      : "Join"}
+                  </button>
+                </div>
+              )}
             </header>
 
             {/* Overlapping Rounded White Chat Sheet */}
@@ -1836,9 +2124,10 @@ export function Chats({ groupsOnly = false }) {
                   setUnreadIncoming(0);
                   scrollBottom("smooth");
                 }}
-                searchQuery={appliedSearch.current}
+                searchQuery={activeSearch}
                 isGroup={conversation.type === "group"}
                 typingUser={activeTyping}
+                onOpenProfile={handleOpenGroupProfile}
               />
 
               <ChatComposer
@@ -1902,11 +2191,44 @@ export function Chats({ groupsOnly = false }) {
         shared={shared}
         groupMembers={groupMembers}
         directDisconnected={directDisconnected}
+        muted={conversation ? isConversationMuted(conversation) : false}
+        muteLabel={
+          conversation
+            ? formatMuteTooltip(conversation._id, conversation.settings?.muted)
+            : ""
+        }
+        infoNotice={infoNotice}
+        onDismissInfoNotice={() => setInfoNotice("")}
+        onToggleMute={() => {
+          if (!conversation) return;
+          if (isConversationMuted(conversation)) {
+            applyMute([id], { muted: false, until: null });
+          } else {
+            setModal({
+              type: "mute",
+              conversationId: id,
+              title: `Mute ${nameOf(conversation)}`,
+            });
+          }
+        }}
         onClose={() => setDetails(false)}
         onOpenImage={(image) => setLightboxImage(image)}
         onOpenVideo={(video) => setLightboxVideo(video)}
         onOpenDocument={(doc) => setLightboxDoc(doc)}
-        onStartCall={(type) => calls.start(id, type, conversation.peer)}
+        onStartCall={(type) =>
+          calls.start(
+            id,
+            type,
+            conversation.type === "group"
+              ? {
+                  _id: conversation._id,
+                  name: conversation.name,
+                  avatar: conversation.avatar,
+                  group: true,
+                }
+              : conversation.peer,
+          )
+        }
         onOpenSearch={() => setSearchOpen(true)}
         onClearHistory={() => {
           if (confirm("Clear your conversation history?"))
@@ -1929,23 +2251,41 @@ export function Chats({ groupsOnly = false }) {
               .catch(() => {});
         }}
         onChangeRole={(row) =>
-          action(
-            "patch",
-            `/chat/${id}/members/${row.user._id}`,
-            { role: row.role === "admin" ? "member" : "admin" },
-            groupMembers.reload,
-          ).catch(() => {})
+          setModal({
+            type: "confirmMemberAction",
+            actionType: row.role === "admin" ? "demote" : "promote",
+            row,
+          })
         }
         onRemoveMember={(row) =>
-          action(
-            "delete",
-            `/chat/${id}/members/${row.user._id}`,
-            null,
-            groupMembers.reload,
-          ).catch(() => {})
+          setModal({
+            type: "confirmMemberAction",
+            actionType: "remove",
+            row,
+          })
         }
-        onAddMember={() => setModal({ type: "addMember" })}
+        onAddMember={() => {
+          const allowedToAdd =
+            conversation?.settings?.role === "admin" ||
+            conversation?.permissions?.add === "members";
+          if (!allowedToAdd) {
+            showInfoNotice(
+              "You can't add members. Only group admins have permission to add members.",
+            );
+            return;
+          }
+          setModal({ type: "addMember" });
+        }}
         onCopyInvite={async () => {
+          const allowedToInvite =
+            conversation?.settings?.role === "admin" ||
+            conversation?.permissions?.invite === "members";
+          if (!allowedToInvite) {
+            showInfoNotice(
+              "You can't share the invite link. Only group admins have permission to manage invite links.",
+            );
+            return;
+          }
           try {
             const data = await request("post", "/users/invitations", {
               conversation: id,
@@ -1953,10 +2293,29 @@ export function Chats({ groupsOnly = false }) {
             await navigator.clipboard.writeText(data.url);
             store.dispatch(toast("Invitation link copied"));
           } catch (err) {
+            showInfoNotice(err?.response?.data?.error || err?.message || "Failed to copy invite link");
+          }
+        }}
+        onEditGroup={() => {
+          const allowedToEdit =
+            conversation?.settings?.role === "admin" ||
+            conversation?.permissions?.edit === "members";
+          if (!allowedToEdit) {
+            showInfoNotice(
+              "You can't edit group settings. Only group admins can edit group info and permissions.",
+            );
+            return;
+          }
+          setModal({ type: "groupEdit" });
+        }}
+        onViewMemberChanges={async () => {
+          try {
+            const events = await request("get", `/chat/${id}/member-changes`);
+            setModal({ type: "memberChanges", events });
+          } catch (err) {
             showError(err);
           }
         }}
-        onEditGroup={() => setModal({ type: "groupEdit" })}
         onLeaveGroup={() =>
           action(
             "delete",
@@ -1967,6 +2326,33 @@ export function Chats({ groupsOnly = false }) {
             .then(() => navigate("/app/chats"))
             .catch(() => {})
         }
+        onOpenHeroAvatar={() => {
+          const hero = conversation.peer || conversation;
+          if (hero.avatar) {
+            openAvatarPreview(hero);
+          } else if (conversation.type === "group") {
+            setModal({
+              type: "profile",
+              kind: "group",
+              conversation,
+            });
+          } else if (conversation.peer) {
+            setModal({
+              type: "profile",
+              kind: "user",
+              person: conversation.peer,
+            });
+          }
+        }}
+        onOpenMemberProfile={(row) => {
+          if (!row?.user) return;
+          setModal({
+            type: "profile",
+            kind: "user",
+            person: row.user,
+            role: row.role,
+          });
+        }}
       />
 
       <MessageContextMenu
@@ -2050,16 +2436,54 @@ export function Chats({ groupsOnly = false }) {
             showError(error);
           }
         }}
-        onAddMember={(userId) =>
+        onAddMember={(userIds, shareHistory = false) => {
+          const list = Array.isArray(userIds) ? userIds : [userIds];
+          if (!list.length) return;
+          setActionPending(true);
           action(
             "post",
             `/chat/${id}/members`,
-            { user: userId },
+            { users: list, shareHistory: Boolean(shareHistory) },
             groupMembers.reload,
           )
+            .then(() => {
+              setModal(null);
+              store.dispatch(
+                toast(
+                  list.length === 1
+                    ? "Member added to group"
+                    : `${list.length} members added to group`,
+                ),
+              );
+            })
+            .catch(() => {})
+            .finally(() => setActionPending(false));
+        }}
+        onConfirmMemberAction={(actionType, row) => {
+          setActionPending(true);
+          const done =
+            actionType === "remove"
+              ? action(
+                  "delete",
+                  `/chat/${id}/members/${row.user._id}`,
+                  null,
+                  groupMembers.reload,
+                )
+              : action(
+                  "patch",
+                  `/chat/${id}/members/${row.user._id}`,
+                  { role: actionType === "promote" ? "admin" : "member" },
+                  groupMembers.reload,
+                );
+          done
             .then(() => setModal(null))
             .catch(() => {})
-        }
+            .finally(() => setActionPending(false));
+        }}
+        onMute={async (convoId, opts) => {
+          setModal(null);
+          await applyMute([convoId], opts);
+        }}
         onMessageAction={messageAction}
         onForward={(targetConversationId, messageIds) => {
           const ids = Array.isArray(messageIds) ? messageIds : [messageIds];
@@ -2100,6 +2524,47 @@ export function Chats({ groupsOnly = false }) {
             })
             .catch(() => {});
         }}
+        onViewPhoto={openAvatarPreview}
+        onSendRequest={async (targetId) => {
+          setActionPending(true);
+          try {
+            await request("post", "/users/connections", { user: targetId });
+            await Promise.all([
+              connections.reload(),
+              groupMembers.reload(),
+            ]);
+            store.dispatch(toast("Connection request sent"));
+            return request("get", `/users/card/${targetId}`);
+          } catch (err) {
+            showError(err);
+            throw err;
+          } finally {
+            setActionPending(false);
+          }
+        }}
+        onAcceptRequest={async (connId, targetId) => {
+          setActionPending(true);
+          try {
+            await request("patch", `/users/connections/${connId}`, {
+              action: "accept",
+            });
+            await Promise.all([
+              connections.reload(),
+              groupMembers.reload(),
+              listings.reload(),
+            ]);
+            store.dispatch(toast("Connection request accepted"));
+            return request("get", `/users/card/${targetId}`);
+          } catch (err) {
+            showError(err);
+            throw err;
+          } finally {
+            setActionPending(false);
+          }
+        }}
+        onStartDirectCall={(convoId, callType, peer) =>
+          calls.start(convoId, callType, peer)
+        }
       />
     </div>
   );

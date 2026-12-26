@@ -184,21 +184,34 @@ mediaRouter.get("/:id", async (req, res) => {
   let permitted = String(media.uploader) === req.user.id;
   if (media.conversation) {
     const memberships = await Member.find({ user: req.user.id }).select(
-      "conversation",
+      "conversation clearedAt historyFrom",
     );
-    const conversations = await Conversation.distinct("_id", {
+    const activeConvs = await Conversation.distinct("_id", {
       _id: { $in: memberships.map((row) => row.conversation) },
       restricted: { $ne: true },
     });
-    const originalMembership = conversations.some(
-      (id) => String(id) === String(media.conversation),
-    );
-    const referenced = await Message.exists({
-      conversation: { $in: conversations },
-      media: media.id,
-      deletedAt: null,
-      hiddenBy: { $ne: req.user.id },
-    });
+    const activeSet = new Set(activeConvs.map(String));
+    const visibleConvoFilters = memberships
+      .filter((m) => activeSet.has(String(m.conversation)))
+      .map((m) => {
+        const ms = Math.max(
+          m.clearedAt?.getTime() || 0,
+          m.historyFrom?.getTime() || 0,
+        );
+        return {
+          conversation: m.conversation,
+          ...(ms > 0 && { createdAt: { $gt: new Date(ms) } }),
+        };
+      });
+    const originalMembership = activeSet.has(String(media.conversation));
+    const referenced = visibleConvoFilters.length
+      ? await Message.exists({
+          $or: visibleConvoFilters,
+          media: media.id,
+          deletedAt: null,
+          hiddenBy: { $ne: req.user.id },
+        })
+      : false;
     permitted =
       Boolean(referenced) ||
       (originalMembership && (permitted || media.category === "group-avatar"));

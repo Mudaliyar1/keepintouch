@@ -51,6 +51,13 @@ app.use(
     },
   }),
 );
+app.use((_req, res, next) => {
+  res.setHeader(
+    "Permissions-Policy",
+    "display-capture=(self), camera=(self), microphone=(self)",
+  );
+  next();
+});
 app.use(
   cors((req, callback) =>
     callback(null, {

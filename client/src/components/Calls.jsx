@@ -1,6 +1,4 @@
 import React, {
-  createContext,
-  useContext,
   useEffect,
   useRef,
   useState,
@@ -53,8 +51,7 @@ import {
   showLocalNotification,
 } from "../services/push";
 
-const Context = createContext(null);
-export const useCalls = () => useContext(Context);
+import { CallsContext } from "./callContext";
 const CALL_KEY = "kit-active-call";
 const CALL_MIN_KEY = "kit-call-minimized";
 function readSavedCall() {
@@ -126,6 +123,10 @@ function ParticipantTile({
   isSelf = false,
   isMuted = false,
   isScreenSpotlight = false,
+  isScreenShare = false,
+  statusLabel = "",
+  spotlightHint = "",
+  onClick,
   audioOutputId = "",
   onMediaRef,
 }) {
@@ -194,6 +195,15 @@ function ParticipantTile({
   return (
     <div
       className={`vc-participant-tile ${isScreenSpotlight ? "is-spotlight" : ""} ${!hasVideo ? "is-audio-only" : ""}`}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={(event) => {
+        if (onClick && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          onClick(event);
+        }
+      }}
     >
       <video
         ref={attach}
@@ -203,9 +213,12 @@ function ParticipantTile({
         data-kit-remote-media={!isSelf ? "true" : undefined}
         style={{
           opacity: hasVideo ? 1 : 0,
-          objectFit: isScreenSpotlight ? "contain" : "cover",
+          objectFit: isScreenSpotlight || isScreenShare ? "contain" : "cover",
         }}
       />
+      {spotlightHint && (
+        <span className="vc-spotlight-hint">{spotlightHint}</span>
+      )}
       {!hasVideo && (
         <div className="vc-tile-avatar-wrap">
           <span className="vc-tile-avatar-ring">
@@ -215,6 +228,11 @@ function ParticipantTile({
       )}
       <div className="vc-tile-label">
         <span>{isSelf ? "You" : person?.name || "Participant"}</span>
+        {statusLabel && (
+          <small className="vc-participant-badge is-ringing" style={{ marginLeft: 4 }}>
+            {statusLabel}
+          </small>
+        )}
         {isMuted && (
           <span className="vc-tile-muted" aria-label="Muted">
             <MicOff size={11} />
@@ -223,6 +241,22 @@ function ParticipantTile({
       </div>
     </div>
   );
+}
+
+function RemoteAudioStream({ stream, sinkId }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (el.srcObject !== (stream || null)) el.srcObject = stream || null;
+    el.muted = false;
+    el.volume = 1;
+    if (sinkId && typeof el.setSinkId === "function") {
+      el.setSinkId(sinkId).catch(() => {});
+    }
+    if (stream) el.play?.().catch(() => {});
+  }, [stream, sinkId]);
+  return <audio ref={ref} autoPlay data-kit-remote-media="true" />;
 }
 
 export function CallsProvider({ children }) {
@@ -245,6 +279,8 @@ export function CallsProvider({ children }) {
   const remoteStreamsRef = useRef(new Map());
   const iceQueuesRef = useRef(new Map());
   const participantsRef = useRef(new Map());
+  const iceCacheRef = useRef({ servers: null, at: 0, promise: null });
+  const graceUntilRef = useRef(readSavedCall()?.status === "answered" ? Date.now() + 5000 : 0);
   const screenStreamRef = useRef(null);
   const prevCamTrackRef = useRef(null);
   const applyingAnswers = useRef(new WeakSet());
@@ -272,6 +308,8 @@ export function CallsProvider({ children }) {
   const [switchingMode, setSwitchingMode] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [isRemoteScreenSharing, setIsRemoteScreenSharing] = useState(false);
+  const [remoteScreenIds, setRemoteScreenIds] = useState(() => new Set());
+  const [spotlightId, setSpotlightId] = useState(null);
   const [remoteScreenHeuristic, setRemoteScreenHeuristic] = useState(false);
   const [isSelfPrimary, setIsSelfPrimary] = useState(false);
   const [viewport, setViewport] = useState(() => ({
@@ -352,6 +390,21 @@ export function CallsProvider({ children }) {
       });
     }
     setRemotePeers(entries);
+    if (
+      entries.length > 0 &&
+      (!remote.current || !entries.some((entry) => entry.stream === remote.current))
+    ) {
+      remote.current = entries[0].stream;
+      setRemoteStream(entries[0].stream);
+    } else if (
+      entries.length === 0 &&
+      remoteStreamsRef.current.size === 0 &&
+      peersRef.current.size === 0
+    ) {
+      remote.current = null;
+      setRemoteStream(null);
+    }
+    setRemoteTrackTick((t) => t + 1);
   }
   function closePeer(peerId) {
     const conn = peersRef.current.get(peerId);
@@ -739,6 +792,7 @@ export function CallsProvider({ children }) {
       screenTrackRef.current = null;
     }
     setScreenSharing(false);
+    setSpotlightId((prev) => (prev === "__self_screen__" ? null : prev));
     setIsSelfPrimary(false);
     if (active) {
       emit("call:media-state", { id: active._id, screen: false }).catch(
@@ -754,27 +808,41 @@ export function CallsProvider({ children }) {
             .find((t) => t.readyState === "live") || null;
     prevCamTrackRef.current = null;
 
-    const peerEntries = [...peersRef.current.entries()];
-    if (pc.current && !peerEntries.some(([, c]) => c === pc.current)) {
-      peerEntries.push([active?.peer?._id || "", pc.current]);
+    const peerEntries = [...peersRef.current.entries()].filter(
+      ([key]) => !(active?.group && key === "__primary__"),
+    );
+    if (
+      pc.current &&
+      !peerEntries.some(([, c]) => c === pc.current)
+    ) {
+      peerEntries.push([active?.group ? active.peer?._id || "" : "", pc.current]);
     }
     for (const [peerId, conn] of peerEntries) {
+      if (!conn || conn.connectionState === "closed") continue;
       try {
-        const sender = conn.getSenders().find((s) => s.track?.kind === "video");
+        const videoTransceiver = conn
+          .getTransceivers?.()
+          .find(
+            (t) =>
+              t.sender?.track?.kind === "video" ||
+              t.receiver?.track?.kind === "video",
+          );
+        const sender =
+          videoTransceiver?.sender ||
+          conn.getSenders().find((s) => s.track?.kind === "video");
         if (sender) {
           if (camTrack) {
+            if (videoTransceiver) videoTransceiver.direction = "sendrecv";
             await sender.replaceTrack(camTrack);
           } else {
-            if (typeof conn.removeTrack === "function") {
-              try {
-                conn.removeTrack(sender);
-              } catch {
-                await sender.replaceTrack(null);
-              }
-            } else {
-              await sender.replaceTrack(null);
-            }
+            await sender.replaceTrack(null);
+            if (videoTransceiver) videoTransceiver.direction = "recvonly";
             if (active && active.status === "answered") {
+              if (conn.signalingState === "have-local-offer") {
+                try {
+                  await conn.setLocalDescription({ type: "rollback" });
+                } catch {}
+              }
               const offer = await conn.createOffer();
               await conn.setLocalDescription(offer);
               await emit("call:offer", {
@@ -799,20 +867,34 @@ export function CallsProvider({ children }) {
     const active = current.current;
     if (!active || active.otherDevice) return;
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      store.dispatch(toast("Screen sharing isn't supported on this browser"));
+      store.dispatch(
+        toast("Screen sharing isn't supported in this browser or PWA window"),
+      );
       return;
     }
     try {
-      const display = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: false,
-      });
+      let display;
+      try {
+        display = await navigator.mediaDevices.getDisplayMedia({
+          video: { cursor: "always" },
+          audio: false,
+        });
+      } catch (firstErr) {
+        if (firstErr?.name === "NotAllowedError") throw firstErr;
+        display = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false,
+        });
+      }
       const track = display.getVideoTracks()[0];
       if (!track) {
         display.getTracks().forEach((t) => t.stop());
+        store.dispatch(toast("No screen video track was captured"));
         return;
       }
-      track.contentHint = "detail";
+      try {
+        track.contentHint = "detail";
+      } catch {}
       screenStreamRef.current = display;
       screenTrackRef.current = track;
       prevCamTrackRef.current =
@@ -820,20 +902,48 @@ export function CallsProvider({ children }) {
         null;
 
       // Replace or add video track on every active peer connection
-      const peerEntries = [...peersRef.current.entries()];
+      const peerEntries = [...peersRef.current.entries()].filter(
+        ([key]) => !(active.group && key === "__primary__"),
+      );
       if (pc.current && !peerEntries.some(([, c]) => c === pc.current)) {
-        peerEntries.push([active.peer?._id || "", pc.current]);
+        peerEntries.push([active.group ? active.peer?._id || "" : "", pc.current]);
       }
 
       for (const [peerId, conn] of peerEntries) {
+        if (!conn || conn.connectionState === "closed") continue;
         try {
-          const videoSender = conn
-            .getSenders()
-            .find((s) => s.track?.kind === "video");
-          if (videoSender) {
+          const videoTransceiver = conn
+            .getTransceivers?.()
+            .find(
+              (t) =>
+                t.sender?.track?.kind === "video" ||
+                t.receiver?.track?.kind === "video",
+            );
+          const videoSender =
+            videoTransceiver?.sender ||
+            conn.getSenders().find((s) => s.track?.kind === "video");
+          const canHotReplace = Boolean(
+            videoSender &&
+              videoSender.track &&
+              (!videoTransceiver ||
+                ["sendrecv", "sendonly"].includes(
+                  videoTransceiver.currentDirection,
+                )),
+          );
+          if (canHotReplace) {
             await videoSender.replaceTrack(track);
           } else {
-            conn.addTrack(track, display);
+            if (videoTransceiver) {
+              videoTransceiver.direction = "sendrecv";
+              await videoTransceiver.sender.replaceTrack(track);
+            } else {
+              conn.addTrack(track, local.current || display);
+            }
+            if (conn.signalingState === "have-local-offer") {
+              try {
+                await conn.setLocalDescription({ type: "rollback" });
+              } catch {}
+            }
             const offer = await conn.createOffer();
             await conn.setLocalDescription(offer);
             await emit("call:offer", {
@@ -842,13 +952,16 @@ export function CallsProvider({ children }) {
               signal: { type: offer.type, sdp: offer.sdp },
             });
           }
-        } catch {}
+        } catch (err) {
+          console.warn("Screen share negotiation failed for peer", peerId, err);
+        }
       }
 
       track.onended = () => {
         stopScreenShare().catch(() => {});
       };
       setScreenSharing(true);
+      setSpotlightId("__self_screen__");
       // On a voice-only call (no remote video yet), show your shared screen on the main stage
       if (active.type !== "video") {
         setIsSelfPrimary(true);
@@ -858,7 +971,15 @@ export function CallsProvider({ children }) {
       );
       store.dispatch(toast("Sharing your screen"));
     } catch (err) {
-      if (err?.name !== "NotAllowedError") showError(err);
+      if (err?.name === "NotAllowedError") {
+        if (/system|denied|capture/i.test(err?.message || "")) {
+          store.dispatch(
+            toast("Screen recording permission was denied by the device"),
+          );
+        }
+      } else {
+        showError(err);
+      }
     }
   }
   async function toggleScreenShare() {
@@ -880,22 +1001,27 @@ export function CallsProvider({ children }) {
       ]);
 
       const excludedIds = new Set();
-      const addExcluded = (value) => {
-        const id = value ? String(value) : "";
-        if (id) excludedIds.add(id);
-      };
-      addExcluded(user?._id || user?.id);
+    const addExcluded = (value) => {
+      const id = value ? String(value) : "";
+      if (id) excludedIds.add(id);
+    };
+    addExcluded(user?._id || user?.id);
+    if (!current.current?.group) {
       addExcluded(current.current?.peer?._id || current.current?.peer?.id);
-      remotePeers.forEach((entry) => {
-        addExcluded(entry?.id);
-        addExcluded(entry?.person?._id || entry?.person?.id);
+    }
+    (current.current?.participants || []).forEach(addExcluded);
+    (current.current?.joined || []).forEach(addExcluded);
+    (current.current?.ringing || []).forEach(addExcluded);
+    remotePeers.forEach((entry) => {
+      addExcluded(entry?.id);
+      addExcluded(entry?.person?._id || entry?.person?.id);
+    });
+    if (participantsRef.current?.forEach) {
+      participantsRef.current.forEach((person, id) => {
+        addExcluded(id);
+        addExcluded(person?._id || person?.id);
       });
-      if (participantsRef.current?.forEach) {
-        participantsRef.current.forEach((person, id) => {
-          addExcluded(id);
-          addExcluded(person?._id || person?.id);
-        });
-      }
+    }
 
       const unique = new Map();
       const addCandidate = (person, keyFallback = "") => {
@@ -994,6 +1120,8 @@ export function CallsProvider({ children }) {
     prevCamTrackRef.current = null;
     setScreenSharing(false);
     setIsRemoteScreenSharing(false);
+    setRemoteScreenIds(new Set());
+    setSpotlightId(null);
     setRemoteScreenHeuristic(false);
     setIsSelfPrimary(false);
     setMoreOpen(false);
@@ -1038,16 +1166,68 @@ export function CallsProvider({ children }) {
       throw new Error(
         "Microphone or camera access requires a secure (HTTPS or localhost) connection.",
       );
-    const captured = await acquireMedia({
-      audio: true,
-      video: type === "video" ? { facingMode: "user" } : false,
-    });
+    let captured;
     if (type === "video") {
+      try {
+        captured = await acquireMedia({
+          audio: true,
+          video: { facingMode: "user" },
+        });
+      } catch (err) {
+        if (
+          ![
+            "NotFoundError",
+            "NotReadableError",
+            "OverconstrainedError",
+            "NotAllowedError",
+            "AbortError",
+          ].includes(err?.name)
+        ) {
+          throw err;
+        }
+        captured = await acquireMedia({ audio: true, video: false });
+        setCamera(false);
+        cameraRef.current = false;
+      }
+    } else {
+      captured = await acquireMedia({ audio: true, video: false });
+    }
+    if (type === "video" && captured.getVideoTracks().length) {
       const detected = captured.getVideoTracks()[0]?.getSettings?.().facingMode;
       facingModeRef.current =
         detected === "environment" ? "environment" : "user";
     }
     return captured;
+  }
+  async function getIceServers() {
+    const cache = iceCacheRef.current;
+    if (cache.servers && Date.now() - cache.at < 5 * 60_000) {
+      return cache.servers;
+    }
+    if (!cache.promise) {
+      cache.promise = request("get", "/calls/ice")
+        .then((servers) => {
+          const list = Array.isArray(servers) && servers.length
+            ? servers
+            : [{ urls: "stun:stun.l.google.com:19302" }];
+          cache.servers = list;
+          cache.at = Date.now();
+          return list;
+        })
+        .catch(() => [{ urls: "stun:stun.l.google.com:19302" }])
+        .finally(() => {
+          cache.promise = null;
+        });
+    }
+    return Promise.race([
+      cache.promise,
+      new Promise((resolve) =>
+        setTimeout(
+          () => resolve(cache.servers || [{ urls: "stun:stun.l.google.com:19302" }]),
+          1500,
+        ),
+      ),
+    ]);
   }
   async function ensureSocket() {
     if (!navigator.onLine) return false;
@@ -1084,9 +1264,21 @@ export function CallsProvider({ children }) {
   async function peer(id, targetPeerId = "") {
     const mapKey = targetPeerId || "__primary__";
     const existing = peersRef.current.get(mapKey);
-    if (existing) return existing;
-    if (!targetPeerId && pc.current) return pc.current;
-    const iceServers = await request("get", "/calls/ice");
+    if (
+      existing &&
+      !["closed", "failed"].includes(existing.connectionState) &&
+      existing.signalingState !== "closed"
+    ) {
+      return existing;
+    }
+    if (existing) {
+      try { existing.close(); } catch {}
+      peersRef.current.delete(mapKey);
+    }
+    if (!targetPeerId && pc.current && !["closed", "failed"].includes(pc.current.connectionState)) {
+      return pc.current;
+    }
+    const iceServers = await getIceServers();
     if (current.current?._id !== id) throw new Error("Call has ended");
     const connection = new RTCPeerConnection({ iceServers });
     peersRef.current.set(mapKey, connection);
@@ -1099,29 +1291,66 @@ export function CallsProvider({ children }) {
     }
     if (screenTrackRef.current?.readyState === "live") {
       try {
-        const sender = connection
-          .getSenders()
-          .find((s) => s.track?.kind === "video");
-        if (sender) sender.replaceTrack(screenTrackRef.current).catch(() => {});
-        else
+        const videoTransceiver = connection
+          .getTransceivers?.()
+          .find(
+            (t) =>
+              t.sender?.track?.kind === "video" ||
+              t.receiver?.track?.kind === "video",
+          );
+        const sender =
+          videoTransceiver?.sender ||
+          connection.getSenders().find((s) => s.track?.kind === "video");
+        if (sender) {
+          if (videoTransceiver) videoTransceiver.direction = "sendrecv";
+          sender.replaceTrack(screenTrackRef.current).catch(() => {});
+        } else {
           connection.addTrack(
             screenTrackRef.current,
-            screenStreamRef.current || local.current,
+            local.current || screenStreamRef.current,
           );
+        }
       } catch {}
     }
 
     connection.ontrack = (event) => {
-      const incomingStream =
-        event.streams[0] || new MediaStream([event.track]);
+      const bump = () => setRemoteTrackTick((t) => t + 1);
+      event.track?.addEventListener?.("unmute", bump);
+      event.track?.addEventListener?.("ended", bump);
+      const mergeStream = (prevStream) => {
+        const incomingTracks =
+          event.streams?.[0]?.getTracks?.() ||
+          (event.track ? [event.track] : []);
+        const nextTracks = [];
+        const seenIds = new Set();
+        const incomingKinds = new Set(incomingTracks.map((t) => t.kind));
+        for (const t of prevStream?.getTracks?.() || []) {
+          if (t.readyState !== "live") continue;
+          // Preserve live tracks of other kinds (e.g. audio during screen share), replace older track of incoming kind
+          if (!incomingKinds.has(t.kind) && !seenIds.has(t.id)) {
+            seenIds.add(t.id);
+            nextTracks.push(t);
+          }
+        }
+        for (const t of incomingTracks) {
+          if (!seenIds.has(t.id)) {
+            seenIds.add(t.id);
+            nextTracks.push(t);
+          }
+        }
+        return new MediaStream(nextTracks);
+      };
       if (targetPeerId) {
-        remoteStreamsRef.current.set(targetPeerId, incomingStream);
+        const merged = mergeStream(remoteStreamsRef.current.get(targetPeerId));
+        remoteStreamsRef.current.set(targetPeerId, merged);
         syncRemotePeersState();
       }
       if (!targetPeerId || remoteStreamsRef.current.size <= 1) {
-        remote.current = incomingStream;
-        setRemoteStream(incomingStream);
+        const nextStream = mergeStream(remote.current);
+        remote.current = nextStream;
+        setRemoteStream(nextStream);
       }
+      bump();
     };
     connection.onicecandidate = (event) => {
       if (event.candidate) {
@@ -1249,6 +1478,35 @@ export function CallsProvider({ children }) {
     try {
       if (!(await ensureSocket())) return;
       if (current.current?._id !== row._id) return;
+      const myId = String(user?._id || user?.id || "");
+      if (row.group) {
+        const targets = (row.joined || [])
+          .map(String)
+          .filter((pid) => pid && pid !== myId);
+        for (const targetPeerId of targets) {
+          const old = peersRef.current.get(targetPeerId);
+          if (old && ["connected", "connecting"].includes(old.connectionState) && preserveHealthy) {
+            continue;
+          }
+          if (old) {
+            try { old.close(); } catch {}
+            peersRef.current.delete(targetPeerId);
+          }
+          if (row.direction === "outgoing" || String(row.caller) === myId) {
+            const conn = await peer(row._id, targetPeerId);
+            const offer = await conn.createOffer();
+            await conn.setLocalDescription(offer);
+            await emit("call:offer", {
+              id: row._id,
+              target: targetPeerId,
+              signal: { type: offer.type, sdp: offer.sdp },
+            });
+          } else {
+            await emit("call:rejoin", { id: row._id, target: targetPeerId });
+          }
+        }
+        return;
+      }
       resetPeer();
       const conn = await peer(row._id);
       if (current.current?._id !== row._id) return;
@@ -1317,9 +1575,30 @@ export function CallsProvider({ children }) {
       const value = await media(row.type);
       if (current.current?._id !== row._id) { value.getTracks().forEach(track => track.stop()); return; }
       setLocalMedia(value);
-      await peer(row._id);
+      const myId = String(user?._id || user?.id || "");
+      if (row.group) {
+        if (row.caller && String(row.caller) !== myId) {
+          await peer(row._id, String(row.caller));
+        } else {
+          await getIceServers();
+        }
+      } else {
+        await peer(row._id);
+      }
       if (current.current?._id !== row._id) return;
-      const accepted = await emit("call:accept", { id: row._id });
+      const accepted = await emit("call:accept", { id: row._id }).catch(
+        async (err) => {
+          if (
+            !["Session expired", "Unauthorized", "Connection unavailable"].includes(
+              err?.message,
+            )
+          )
+            throw err;
+          await refresh().catch(() => {});
+          if (!(await ensureSocket())) throw err;
+          return emit("call:accept", { id: row._id });
+        },
+      );
       if (current.current?._id === row._id) update({ ...current.current, ...accepted });
     } catch (err) {
       if (current.current?._id === row._id) {
@@ -1331,6 +1610,91 @@ export function CallsProvider({ children }) {
       busy.current = false;
       setWorking(false);
     }
+  }
+  async function join(activeCall, conversation) {
+    if (!activeCall?._id) return;
+    if (current.current?._id === activeCall._id) {
+      setMinimized(false);
+      return;
+    }
+    if (current.current) {
+      showError(new Error("You're already on a call."));
+      return;
+    }
+    if (busy.current) return;
+    unlockCallAudio().then(setAudioReady).catch(() => {});
+    busy.current = true;
+    setWorking(true);
+    try {
+      if (!(await ensureSocket())) {
+        throw new Error("You're not connected. Try again when you're online.");
+      }
+      const value = await media(activeCall.type);
+      if (current.current) {
+        value.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      setLocalMedia(value);
+      await getIceServers();
+      const joinedRow = await emit("call:join", { id: activeCall._id }).catch(
+        async (err) => {
+          if (
+            !["Session expired", "Unauthorized", "Connection unavailable"].includes(
+              err?.message,
+            )
+          )
+            throw err;
+          await refresh().catch(() => {});
+          if (!(await ensureSocket())) throw err;
+          return emit("call:join", { id: activeCall._id });
+        },
+      );
+      (joinedRow.participantProfiles || []).forEach((p) => {
+        const pid = String(p?._id || p?.id || "");
+        if (pid) participantsRef.current.set(pid, p);
+      });
+      setMinimized(false);
+      update({
+        ...joinedRow,
+        group: true,
+        direction: "incoming",
+        conversationName: conversation?.name || joinedRow.conversationName,
+        peer: {
+          _id: conversation?._id || joinedRow.conversation,
+          name: conversation?.name || joinedRow.conversationName || "Group call",
+          avatar: conversation?.avatar,
+          group: true,
+        },
+      });
+    } catch (err) {
+      cleanup();
+      showError(err);
+    } finally {
+      busy.current = false;
+      setWorking(false);
+    }
+  }
+  async function inviteToCall(person) {
+    const active = current.current;
+    const targetId = String(person?._id || person?.id || "");
+    if (!active?._id || !targetId) return;
+    try {
+      if (!(await ensureSocket())) {
+        throw new Error("You're not connected. Try again when you're online.");
+      }
+      participantsRef.current.set(targetId, person);
+      const updated = await emit("call:invite", {
+        id: active._id,
+        target: targetId,
+      });
+      update({ ...active, ...updated, group: true });
+      store.dispatch(toast(`Ringing ${person.name || "contact"}…`));
+    } catch (err) {
+      showError(err);
+    }
+  }
+  function open() {
+    if (current.current) setMinimized(false);
   }
   async function end(reject = false) {
     const row = current.current;
@@ -1357,7 +1721,7 @@ export function CallsProvider({ children }) {
       clearStale();
       if (!current.current) {
         setMinimized(false);
-        update({ ...row, direction: "incoming" });
+        update({ ...row, status: "ringing", direction: "incoming" });
         if (document.hidden && !hasActivePushSubscription()) {
           showLocalNotification(
             `Incoming ${row.type} call from ${row.peer?.name || "Your contact"}`,
@@ -1371,18 +1735,28 @@ export function CallsProvider({ children }) {
           );
         }
       }
-      if (current.current?._id === row._id && !current.current.otherDevice)
+      if (
+        current.current?._id === row._id &&
+        !current.current.otherDevice &&
+        !row.group &&
+        row.status === "ringing"
+      )
         emit("call:alerting", { id: row._id }).catch(() => {});
     };
     const restore = async (row) => {
       clearStale();
+      graceUntilRef.current = Date.now() + 5000;
+      (row.participantProfiles || []).forEach((p) => {
+        const pid = String(p?._id || p?.id || "");
+        if (pid) participantsRef.current.set(pid, p);
+      });
       if (row.status === "answered") answerPlayed.current = row._id;
       update(row);
       try {
         await ensureLiveMedia(row.type, row._id);
         if (current.current?._id !== row._id) return;
         if (row.status === "answered") {
-          await renegotiatePeer(row, true);
+          await renegotiatePeer(row, false);
         }
       } catch (err) {
         showError(err);
@@ -1398,11 +1772,28 @@ export function CallsProvider({ children }) {
       setMinimized(true);
       update({ ...row, direction: "incoming", otherDevice: true });
     };
-    const rejoin = async ({ id }) => {
+    const rejoin = async ({ id, from }) => {
       const active = current.current;
-      if (!active || active._id !== id || active.direction !== "outgoing")
-        return;
+      if (!active || active._id !== id) return;
+      const targetPeerId = active.group && from ? String(from) : "";
+      if (!targetPeerId && active.direction !== "outgoing") return;
       try {
+        if (targetPeerId) {
+          const old = peersRef.current.get(targetPeerId);
+          if (old) {
+            try { old.close(); } catch {}
+            peersRef.current.delete(targetPeerId);
+          }
+          const conn = await peer(id, targetPeerId);
+          const offer = await conn.createOffer();
+          await conn.setLocalDescription(offer);
+          await emit("call:offer", {
+            id,
+            target: targetPeerId,
+            signal: { type: offer.type, sdp: offer.sdp },
+          });
+          return;
+        }
         resetPeer();
         const conn = await peer(id);
         const offer = await conn.createOffer();
@@ -1412,7 +1803,7 @@ export function CallsProvider({ children }) {
           signal: { type: offer.type, sdp: offer.sdp },
         });
       } catch (err) {
-        showError(err);
+        if (!targetPeerId) showError(err);
       }
     };
     const availability = (row) => {
@@ -1423,18 +1814,52 @@ export function CallsProvider({ children }) {
       const active = current.current;
       if (!active || active._id !== row._id) return;
       update({ ...active, ...row });
-      if (active.direction === "outgoing")
-        try {
-          const connection = await peer(row._id);
-          const offer = await connection.createOffer();
-          await connection.setLocalDescription(offer);
-          await emit("call:offer", {
-            id: row._id,
-            signal: { type: offer.type, sdp: offer.sdp },
-          });
-        } catch (err) {
-          if (current.current?._id === row._id) { showError(err); end(); }
+      if (active.direction !== "outgoing") return;
+      const myId = String(user?._id || user?.id || "");
+      if (row.group || active.group) {
+        const targets = [
+          ...new Set(
+            [
+              ...(row.joined || []).map(String),
+              ...(row.acceptedBy ? [String(row.acceptedBy)] : []),
+            ].filter((pid) => pid && pid !== myId),
+          ),
+        ];
+        if (!targets.length) return;
+        let sentCount = 0;
+        let lastErr = null;
+        for (const targetPeerId of targets) {
+          try {
+            const connection = await peer(row._id, targetPeerId);
+            const offer = await connection.createOffer();
+            await connection.setLocalDescription(offer);
+            await emit("call:offer", {
+              id: row._id,
+              target: targetPeerId,
+              signal: { type: offer.type, sdp: offer.sdp },
+            });
+            sentCount += 1;
+          } catch (err) {
+            lastErr = err;
+          }
         }
+        if (!sentCount && lastErr && current.current?._id === row._id) {
+          showError(lastErr);
+          end();
+        }
+        return;
+      }
+      try {
+        const connection = await peer(row._id);
+        const offer = await connection.createOffer();
+        await connection.setLocalDescription(offer);
+        await emit("call:offer", {
+          id: row._id,
+          signal: { type: offer.type, sdp: offer.sdp },
+        });
+      } catch (err) {
+        if (current.current?._id === row._id) { showError(err); end(); }
+      }
     };
     const participantJoined = async (row) => {
       const active = current.current;
@@ -1451,6 +1876,11 @@ export function CallsProvider({ children }) {
           target: joinedId,
           signal: { type: offer.type, sdp: offer.sdp },
         });
+        if (screenTrackRef.current?.readyState === "live") {
+          emit("call:media-state", { id: row._id, screen: true }).catch(
+            () => {},
+          );
+        }
       } catch {}
     };
     const participantLeft = (row) => {
@@ -1463,6 +1893,7 @@ export function CallsProvider({ children }) {
       const active = current.current;
       if (!active || active._id !== id || active.otherDevice) return;
       const targetPeerId = active.group && from ? String(from) : "";
+      const myId = String(user?._id || user?.id || "");
       try {
         const mapKey = targetPeerId || "__primary__";
         // Reuse existing 1:1 connection for mid-call renegotiations (e.g., voice -> screen share)
@@ -1476,7 +1907,29 @@ export function CallsProvider({ children }) {
         if (!targetPeerId && pc.current && !active.group && !canReusePrimary) {
           resetPeer();
         }
-        const connection = await peer(id, targetPeerId);
+        let connection = await peer(id, targetPeerId);
+        if (connection.signalingState === "have-local-offer") {
+          const polite = targetPeerId
+            ? myId < targetPeerId
+            : active.direction !== "outgoing";
+          if (!polite) return;
+          try {
+            await connection.setLocalDescription({ type: "rollback" });
+          } catch {}
+        }
+        if (
+          connection.signalingState !== "stable" &&
+          connection.signalingState !== "closed"
+        ) {
+          if (targetPeerId) {
+            try { connection.close(); } catch {}
+            peersRef.current.delete(targetPeerId);
+            connection = await peer(id, targetPeerId);
+          } else {
+            resetPeer();
+            connection = await peer(id, targetPeerId);
+          }
+        }
         await connection.setRemoteDescription(signal);
         await flush(connection, targetPeerId);
         const answer = await connection.createAnswer();
@@ -1488,6 +1941,9 @@ export function CallsProvider({ children }) {
         });
         if (!peersRef.current.has(mapKey)) {
           peersRef.current.set(mapKey, connection);
+        }
+        if (screenTrackRef.current?.readyState === "live") {
+          emit("call:media-state", { id, screen: true }).catch(() => {});
         }
       } catch (err) {
         if (!targetPeerId) {
@@ -1544,13 +2000,36 @@ export function CallsProvider({ children }) {
     const mediaState = (row) => {
       const active = current.current;
       if (!active || active._id !== row?.id) return;
-      if (String(row?.from || "") === String(user?._id || user?.id || "")) {
+      const fromId = String(row?.from || "");
+      if (fromId === String(user?._id || user?.id || "")) {
         return;
       }
       if (typeof row?.screen === "boolean") {
         setIsRemoteScreenSharing(row.screen);
-        if (!row.screen) setRemoteScreenHeuristic(false);
+        if (fromId) {
+          setRemoteScreenIds((prev) => {
+            const next = new Set(prev);
+            if (row.screen) next.add(fromId);
+            else next.delete(fromId);
+            return next;
+          });
+        }
+        if (row.screen && fromId) {
+          setSpotlightId(fromId);
+        } else if (!row.screen) {
+          setRemoteScreenHeuristic(false);
+          setSpotlightId((prev) => (prev === fromId ? null : prev));
+        }
       }
+    };
+    const participantsUpdated = (row) => {
+      const active = current.current;
+      if (!active || active._id !== row?._id) return;
+      (row.participantProfiles || []).forEach((p) => {
+        const pid = String(p?._id || p?.id || "");
+        if (pid) participantsRef.current.set(pid, p);
+      });
+      update({ ...active, ...row });
     };
     const ended = (row) => {
       clearStale();
@@ -1567,6 +2046,7 @@ export function CallsProvider({ children }) {
       "call:accepted": accepted,
       "call:participant-joined": participantJoined,
       "call:participant-left": participantLeft,
+      "call:participants": participantsUpdated,
       "call:media-state": mediaState,
       "call:offer": offer,
       "call:answer": answer,
@@ -1584,6 +2064,7 @@ export function CallsProvider({ children }) {
   }, [user?._id]);
   useEffect(() => {
     const unlock = () => { if (user) unlockCallAudio().then(setAudioReady).catch(() => {}); };
+    if (user?._id) getIceServers().catch(() => {});
     const updateOnline = () => setOnline(navigator.onLine);
     const updateSignaling = () => setSignalingOnline(socket.connected);
     document.addEventListener("pointerdown", unlock);
@@ -1603,9 +2084,16 @@ export function CallsProvider({ children }) {
   }, [user?._id]);
   const canSignal = online && signalingOnline;
   const ringingTone = call?.otherDevice ? null : call?.status === "ringing" ? !canSignal ? "unavailable" : call.direction === "incoming" ? "incoming" : call.recipientReachable !== false ? "ringback" : "unavailable" : null;
-  const connectionLost = !call?.otherDevice && call?.status === "answered" && (!online || ["disconnected", "failed"].includes(connection));
+  const connectionLost =
+    !call?.otherDevice &&
+    call?.status === "answered" &&
+    (!online || ["disconnected", "failed"].includes(connection));
   useEffect(() => {
-    const tone = ringingTone || (connectionLost ? "unavailable" : null);
+    const tone =
+      ringingTone ||
+      (connectionLost && Date.now() > graceUntilRef.current
+        ? "unavailable"
+        : null);
     if (!tone) return;
     return playCallTone(tone, preferencesRef.current, Boolean(ringingTone));
   }, [ringingTone, connectionLost, call?._id, preferences.ringtone, preferences.ringtoneVolume, preferences.callTones]);
@@ -1755,7 +2243,9 @@ export function CallsProvider({ children }) {
     if ("mediaSession" in navigator) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: call.peer?.name || "Your contact",
+          title: call.group
+            ? call.conversationName || call.peer?.name || "Group call"
+            : call.peer?.name || "Your contact",
           artist: `Keep in Touch · ${call.type === "video" ? "Video call" : "Voice call"}`,
           artwork: [{ src: "/icon-192.png", sizes: "192x192", type: "image/png" }],
         });
@@ -1881,16 +2371,35 @@ export function CallsProvider({ children }) {
       remoteStream.removeEventListener?.("removetrack", inspect);
     };
   }, [remoteStream, remoteTrackTick, isSelfPrimary, minimized, screenSharing, isRemoteScreenSharing]);
+  const hasRemoteVideoTrack = (() => {
+    void remoteTrackTick;
+    const primaryVideo = Boolean(
+      remoteStream
+        ?.getVideoTracks?.()
+        .some((track) => track.readyState === "live" && track.enabled),
+    );
+    const peerVideo = remotePeers.some((entry) =>
+      entry.stream
+        ?.getVideoTracks?.()
+        .some((track) => track.readyState === "live" && track.enabled),
+    );
+    return primaryVideo || peerVideo;
+  })();
+
   useEffect(() => {
     const showVideoStage =
       Boolean(call) &&
       !call.otherDevice &&
       call.status === "answered" &&
-      (call.type === "video" || screenSharing || isRemoteScreenSharing || remoteScreenHeuristic);
+      (call.type === "video" ||
+        screenSharing ||
+        isRemoteScreenSharing ||
+        remoteScreenHeuristic ||
+        hasRemoteVideoTrack);
     if (minimized || !showVideoStage) {
       return;
     }
-    if (remotePeers.length >= 2) return;
+    if (call?.group || remotePeers.length >= 2) return;
     const primaryEl = primaryVideoRef.current;
     const miniEl = miniVideoRef.current;
     const localVisualStream =
@@ -1948,9 +2457,12 @@ export function CallsProvider({ children }) {
     minimized,
     call?.type,
     call?.status,
+    call?.group,
     screenSharing,
     isRemoteScreenSharing,
     remoteScreenHeuristic,
+    hasRemoteVideoTrack,
+    remoteTrackTick,
     remotePeers.length,
     selectedOutputId,
   ]);
@@ -2422,7 +2934,8 @@ export function CallsProvider({ children }) {
     (call.type === "video" ||
       screenSharing ||
       isRemoteScreenSharing ||
-      remoteScreenHeuristic);
+      remoteScreenHeuristic ||
+      hasRemoteVideoTrack);
   const attachRemoteVideo = (videoEl) => {
     remoteVideo.current = videoEl;
     if (videoEl && remoteStream && videoEl.srcObject !== remoteStream) {
@@ -2478,14 +2991,6 @@ export function CallsProvider({ children }) {
           !/speaker|earpiece|handset/i.test(d.displayLabel || ""),
       );
 
-  const hasRemoteVideoTrack = (() => {
-    void remoteTrackTick;
-    return Boolean(
-      remoteStream
-        ?.getVideoTracks?.()
-        .some((track) => track.readyState === "live" && track.enabled),
-    );
-  })();
   const isRemoteVideoScreen = isRemoteScreenSharing || remoteScreenHeuristic;
   const selfMiniCardW = viewport.w >= 768 ? 132 : 104;
   const selfMiniCardH = viewport.w >= 768 ? 184 : 146;
@@ -2615,8 +3120,57 @@ export function CallsProvider({ children }) {
     );
   });
 
+  const myUserId = String(user?._id || user?.id || "");
+  const joinedSet = new Set((call?.joined || []).map(String));
+  const ringingSet = new Set((call?.ringing || []).map(String));
+  const profileById = new Map();
+  (call?.participantProfiles || []).forEach((p) => {
+    const pid = String(p?._id || p?.id || "");
+    if (pid) profileById.set(pid, p);
+  });
+  if (call?.peer && !call?.group) {
+    const pid = String(call.peer._id || call.peer.id || "");
+    if (pid && !profileById.has(pid)) profileById.set(pid, call.peer);
+  }
+  remotePeers.forEach((entry) => {
+    if (entry.person) profileById.set(entry.id, entry.person);
+  });
+  participantsRef.current.forEach((person, pid) => {
+    if (person && !profileById.has(pid)) profileById.set(pid, person);
+  });
+  const callParticipantIds = [
+    ...new Set([
+      ...(call?.participants || []).map(String),
+      ...joinedSet,
+      ...ringingSet,
+      ...remotePeers.map((r) => r.id),
+    ]),
+  ].filter((pid) => pid && pid !== myUserId);
+  const callParticipantEntries = callParticipantIds.map((pid) => {
+    const remoteEntry = remotePeers.find((r) => r.id === pid);
+    const status =
+      joinedSet.has(pid) || Boolean(remoteEntry?.stream)
+        ? "joined"
+        : ringingSet.has(pid)
+          ? "ringing"
+          : "missed";
+    return {
+      id: pid,
+      person:
+        profileById.get(pid) ||
+        remoteEntry?.person || { _id: pid, name: "Participant" },
+      stream: remoteEntry?.stream || null,
+      status,
+    };
+  });
+  const isGroupGrid = Boolean(
+    remotePeers.length >= 2 || (call?.group && callParticipantEntries.length >= 1),
+  );
+
   return (
-    <Context.Provider value={{ start }}>
+    <CallsContext.Provider
+      value={{ start, join, open, currentId: call?._id || null }}
+    >
       <div
         ref={dragBoundsRef}
         aria-hidden="true"
@@ -2663,7 +3217,9 @@ export function CallsProvider({ children }) {
               </span>
               <span className="call-island-copy">
                 <strong className="call-island-name">
-                  {call.peer?.name || "Your contact"}
+                  {call.group
+                    ? call.conversationName || call.peer?.name || "Group call"
+                    : call.peer?.name || "Your contact"}
                 </strong>
                 <span className="call-island-subrow">
                   <span className="call-island-status">{compactStatus}</span>
@@ -2743,11 +3299,23 @@ export function CallsProvider({ children }) {
               )}
             </div>
             {!call.otherDevice && (
-              <audio
-                ref={attachRemoteAudio}
-                autoPlay
-                data-kit-remote-media="true"
-              />
+              <>
+                {remotePeers.length > 0 ? (
+                  remotePeers.map((entry) => (
+                    <RemoteAudioStream
+                      key={`dock-audio-${entry.id}`}
+                      stream={entry.stream}
+                      sinkId={selectedOutputId}
+                    />
+                  ))
+                ) : (
+                  <audio
+                    ref={attachRemoteAudio}
+                    autoPlay
+                    data-kit-remote-media="true"
+                  />
+                )}
+              </>
             )}
           </motion.div>
         )}
@@ -2896,68 +3464,151 @@ export function CallsProvider({ children }) {
             >
               {/* Edge-to-Edge Remote Video Stage */}
               <div
-                className={`vid-stage ${remotePeers.length >= 2 ? "is-group" : ""}`}
+                className={`vid-stage ${isGroupGrid ? "is-group" : ""}`}
               >
-                {remotePeers.length >= 2 ? (
-                  <div
-                    className={`vc-group-stage ${screenSharing ? "has-spotlight" : remotePeers.length + 1 >= 5 ? "is-many" : "is-quad"}`}
-                  >
-                    {screenSharing ? (
-                      <>
-                        <div className="vc-spotlight-pane">
-                          <ParticipantTile
-                            person={user}
-                            stream={screenStreamRef.current}
-                            isSelf
-                            isMuted={muted}
-                            isScreenSpotlight
-                          />
-                        </div>
-                        <div className="vc-spotlight-strip">
-                          <ParticipantTile
-                            person={user}
-                            stream={stream}
-                            isSelf
-                            isMuted={muted}
-                          />
-                          {remotePeers.map((entry) => (
+                {isGroupGrid ? (() => {
+                  const gridItems = [
+                    ...(screenSharing
+                      ? [
+                          {
+                            key: "__self_screen__",
+                            person: user,
+                            stream: screenStreamRef.current,
+                            isSelf: true,
+                            isMuted: muted,
+                            isScreenShare: true,
+                            statusLabel: "Sharing screen",
+                          },
+                        ]
+                      : []),
+                    {
+                      key: "__self__",
+                      person: user,
+                      stream,
+                      isSelf: true,
+                      isMuted: muted,
+                      isScreenShare: false,
+                      statusLabel: "",
+                    },
+                    ...callParticipantEntries.map((entry) => ({
+                      key: entry.id,
+                      person: entry.person,
+                      stream: entry.stream,
+                      isSelf: false,
+                      isMuted: false,
+                      isScreenShare: remoteScreenIds.has(entry.id),
+                      statusLabel:
+                        entry.status === "ringing"
+                          ? "Ringing…"
+                          : entry.status === "missed"
+                            ? "No answer"
+                            : remoteScreenIds.has(entry.id)
+                              ? "Sharing screen"
+                              : "",
+                    })),
+                  ];
+                  const spotlightItem = spotlightId
+                    ? gridItems.find((item) => item.key === spotlightId) || null
+                    : null;
+                  const stripItems = spotlightItem
+                    ? gridItems.filter((item) => item.key !== spotlightItem.key)
+                    : [];
+                  return (
+                    <div
+                      className={`vc-group-stage ${spotlightItem ? "has-spotlight" : gridItems.length >= 5 ? "is-many" : "is-quad"}`}
+                    >
+                      {spotlightItem ? (
+                        <>
+                          <div className="vc-spotlight-pane">
                             <ParticipantTile
-                              key={entry.id}
-                              person={entry.person}
-                              stream={entry.stream}
-                              audioOutputId={selectedOutputId}
-                              onMediaRef={(el) => {
-                                if (el) remoteAudioRefs.current[entry.id] = el;
-                                else delete remoteAudioRefs.current[entry.id];
+                              key={`spot-${spotlightItem.key}`}
+                              person={spotlightItem.person}
+                              stream={spotlightItem.stream}
+                              isSelf={spotlightItem.isSelf}
+                              isMuted={spotlightItem.isMuted}
+                              isScreenSpotlight
+                              isScreenShare={spotlightItem.isScreenShare}
+                              statusLabel={spotlightItem.statusLabel}
+                              spotlightHint="Tap to show all"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setSpotlightId(null);
                               }}
+                              audioOutputId={selectedOutputId}
+                              onMediaRef={
+                                spotlightItem.isSelf
+                                  ? undefined
+                                  : (el) => {
+                                      if (el)
+                                        remoteAudioRefs.current[spotlightItem.key] = el;
+                                      else
+                                        delete remoteAudioRefs.current[spotlightItem.key];
+                                    }
+                              }
                             />
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <ParticipantTile
-                          person={user}
-                          stream={stream}
-                          isSelf
-                          isMuted={muted}
-                        />
-                        {remotePeers.map((entry) => (
+                          </div>
+                          {stripItems.length > 0 && (
+                            <div className="vc-spotlight-strip">
+                              {stripItems.map((item) => (
+                                <ParticipantTile
+                                  key={`strip-${item.key}`}
+                                  person={item.person}
+                                  stream={item.stream}
+                                  isSelf={item.isSelf}
+                                  isMuted={item.isMuted}
+                                  isScreenShare={item.isScreenShare}
+                                  statusLabel={item.statusLabel}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setSpotlightId(item.key);
+                                  }}
+                                  audioOutputId={selectedOutputId}
+                                  onMediaRef={
+                                    item.isSelf
+                                      ? undefined
+                                      : (el) => {
+                                          if (el)
+                                            remoteAudioRefs.current[item.key] = el;
+                                          else
+                                            delete remoteAudioRefs.current[item.key];
+                                        }
+                                  }
+                                />
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        gridItems.map((item) => (
                           <ParticipantTile
-                            key={entry.id}
-                            person={entry.person}
-                            stream={entry.stream}
-                            audioOutputId={selectedOutputId}
-                            onMediaRef={(el) => {
-                              if (el) remoteAudioRefs.current[entry.id] = el;
-                              else delete remoteAudioRefs.current[entry.id];
+                            key={`tile-${item.key}`}
+                            person={item.person}
+                            stream={item.stream}
+                            isSelf={item.isSelf}
+                            isMuted={item.isMuted}
+                            isScreenShare={item.isScreenShare}
+                            statusLabel={item.statusLabel}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setSpotlightId(item.key);
                             }}
+                            audioOutputId={selectedOutputId}
+                            onMediaRef={
+                              item.isSelf
+                                ? undefined
+                                : (el) => {
+                                    if (el)
+                                      remoteAudioRefs.current[item.key] = el;
+                                    else
+                                      delete remoteAudioRefs.current[item.key];
+                                  }
+                            }
                           />
-                        ))}
-                      </>
-                    )}
-                  </div>
-                ) : (
+                        ))
+                      )}
+                    </div>
+                  );
+                })() : (
                   <>
                     <video
                       ref={primaryVideoRef}
@@ -3028,7 +3679,11 @@ export function CallsProvider({ children }) {
                 </motion.button>
 
                 <div className="vid-identity-pill">
-                  <strong>{call.peer?.name || "Your contact"}</strong>
+                  <strong>
+                    {call.group
+                      ? call.conversationName || call.peer?.name || "Group call"
+                      : call.peer?.name || "Your contact"}
+                  </strong>
                   <span role="status" className="vid-status-row">
                     <i
                       className={`vid-live-dot ${connection === "connected" ? "is-live" : ""}`}
@@ -3080,7 +3735,7 @@ export function CallsProvider({ children }) {
               </AnimatePresence>
 
               {/* Sleek Draggable Mini-Preview Card (Self ↔ Remote swap on tap) */}
-              {remotePeers.length < 2 && (
+              {!isGroupGrid && (
                 <motion.div
                   ref={selfPipRef}
                   className="vid-self-pip"
@@ -3301,7 +3956,11 @@ export function CallsProvider({ children }) {
                   </span>
                 ) : (
                   <div className="vc-title-stack">
-                    <h2>{call.peer?.name || "Your contact"}</h2>
+                    <h2>
+                      {call.group
+                        ? call.conversationName || call.peer?.name || "Group call"
+                        : call.peer?.name || "Your contact"}
+                    </h2>
                     <span
                       role="status"
                       className={`vc-status vc-status-line ${call.status === "answered" && !connectionLost ? "is-connected" : ""}`}
@@ -3359,49 +4018,142 @@ export function CallsProvider({ children }) {
                 )}
               </AnimatePresence>
 
-              {/* Centered Caller Avatar with Crisp Cream Ring & Lavender Sound Rings */}
-              <div className="vc-avatar-stage">
-                <div className="vc-avatar-wrap">
-                  {[0, 0.9, 1.8].map((delay, idx) => (
-                    <motion.span
-                      key={idx}
-                      className="vc-pulse-ring is-lav"
-                      aria-hidden="true"
-                      animate={
-                        call.status === "ringing"
-                          ? { scale: [1, 1.38, 1.72], opacity: [0.34, 0.14, 0] }
-                          : { scale: [1, 1.28, 1.52], opacity: [0.22, 0.08, 0] }
+              {/* Centered Caller Avatar OR Group Participant Cards */}
+              {isGroupGrid && !isIncomingRinging ? (
+                <div className="vc-voice-cards-stage">
+                  {(!spotlightId || spotlightId === "__self__") && (
+                    <div
+                      className={`vc-voice-card ${spotlightId === "__self__" ? "is-spotlight" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        setSpotlightId((prev) =>
+                          prev === "__self__" ? null : "__self__",
+                        )
                       }
-                      transition={{
-                        duration: call.status === "ringing" ? 2.8 : 4.2,
-                        delay,
-                        repeat: Infinity,
-                        ease: "easeOut",
-                      }}
-                    />
-                  ))}
-                  <div className="vc-avatar-ring is-compact-128">
-                    <Avatar person={call.peer} size={128} />
-                  </div>
+                    >
+                      <Avatar
+                        person={user}
+                        size={spotlightId === "__self__" ? 92 : 62}
+                      />
+                      <strong>You</strong>
+                      <span className="vc-participant-badge is-joined">
+                        {muted ? "Muted" : "In call"}
+                      </span>
+                    </div>
+                  )}
+                  {callParticipantEntries
+                    .filter((entry) => !spotlightId || spotlightId === entry.id)
+                    .map((entry) => (
+                      <div
+                        key={`voice-card-${entry.id}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() =>
+                          setSpotlightId((prev) =>
+                            prev === entry.id ? null : entry.id,
+                          )
+                        }
+                        className={`vc-voice-card ${entry.status === "ringing" ? "is-ringing" : ""} ${spotlightId === entry.id ? "is-spotlight" : ""}`}
+                      >
+                        <Avatar
+                          person={entry.person}
+                          size={spotlightId === entry.id ? 92 : 62}
+                        />
+                        <strong>{entry.person?.name || "Participant"}</strong>
+                        <span
+                          className={`vc-participant-badge ${entry.status === "joined" ? "is-joined" : entry.status === "ringing" ? "is-ringing" : ""}`}
+                        >
+                          {entry.status === "joined"
+                            ? "Connected"
+                            : entry.status === "ringing"
+                              ? "Ringing…"
+                              : "No answer"}
+                        </span>
+                      </div>
+                    ))}
+                  {!call.otherDevice && (
+                    <>
+                      {remotePeers.length > 0 ? (
+                        remotePeers.map((entry) => (
+                          <RemoteAudioStream
+                            key={`voice-group-audio-${entry.id}`}
+                            stream={entry.stream}
+                            sinkId={selectedOutputId}
+                          />
+                        ))
+                      ) : (
+                        <audio
+                          ref={attachRemoteAudio}
+                          autoPlay
+                          data-kit-remote-media="true"
+                        />
+                      )}
+                    </>
+                  )}
                 </div>
-                {isIncomingRinging && (
-                  <div className="vc-incoming-identity">
-                    <h1>{call.peer?.name || "Your contact"}</h1>
-                    <span>
-                      {call.peer?.username
-                        ? `@${call.peer.username} · Ringing…`
-                        : "Ringing…"}
-                    </span>
+              ) : (
+                <div className="vc-avatar-stage">
+                  <div className="vc-avatar-wrap">
+                    {[0, 0.9, 1.8].map((delay, idx) => (
+                      <motion.span
+                        key={idx}
+                        className="vc-pulse-ring is-lav"
+                        aria-hidden="true"
+                        animate={
+                          call.status === "ringing"
+                            ? { scale: [1, 1.38, 1.72], opacity: [0.34, 0.14, 0] }
+                            : { scale: [1, 1.28, 1.52], opacity: [0.22, 0.08, 0] }
+                        }
+                        transition={{
+                          duration: call.status === "ringing" ? 2.8 : 4.2,
+                          delay,
+                          repeat: Infinity,
+                          ease: "easeOut",
+                        }}
+                      />
+                    ))}
+                    <div className="vc-avatar-ring is-compact-128">
+                      <Avatar person={call.peer} size={128} />
+                    </div>
                   </div>
-                )}
-                {!call.otherDevice && (
-                  <audio
-                    ref={attachRemoteAudio}
-                    autoPlay
-                    data-kit-remote-media="true"
-                  />
-                )}
-              </div>
+                  {isIncomingRinging && (
+                    <div className="vc-incoming-identity">
+                      <h1>
+                        {call.group
+                          ? call.conversationName || call.peer?.name || "Group call"
+                          : call.peer?.name || "Your contact"}
+                      </h1>
+                      <span>
+                        {call.group && call.peer?.name
+                          ? `${call.peer.name} · Ringing…`
+                          : call.peer?.username
+                            ? `@${call.peer.username} · Ringing…`
+                            : "Ringing…"}
+                      </span>
+                    </div>
+                  )}
+                  {!call.otherDevice && (
+                    <>
+                      {remotePeers.length > 0 ? (
+                        remotePeers.map((entry) => (
+                          <RemoteAudioStream
+                            key={`voice-audio-${entry.id}`}
+                            stream={entry.stream}
+                            sinkId={selectedOutputId}
+                          />
+                        ))
+                      ) : (
+                        <audio
+                          ref={attachRemoteAudio}
+                          autoPlay
+                          data-kit-remote-media="true"
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* Floating Rounded Bottom Control Sheet */}
               <div className="vc-control-sheet">
@@ -3666,7 +4418,7 @@ export function CallsProvider({ children }) {
               }}
             >
               <div className="vc-add-head">
-                <h3>Add to call</h3>
+                <h3>Manage call</h3>
                 <button
                   type="button"
                   className="vc-top-btn is-compact"
@@ -3681,11 +4433,49 @@ export function CallsProvider({ children }) {
                 <input
                   value={addQuery}
                   onChange={(e) => setAddQuery(e.target.value)}
-                  placeholder="Search contacts…"
+                  placeholder="Search contacts to add…"
                   aria-label="Search contacts"
                 />
               </div>
               <div className="vc-add-list">
+                {callParticipantEntries.length > 0 && (
+                  <div className="vc-manage-section">
+                    <div className="vc-manage-label">In this call</div>
+                    {callParticipantEntries.map((entry) => (
+                      <div className="vc-add-row" key={`manage-${entry.id}`}>
+                        <div className="vc-add-avatar-wrap">
+                          <Avatar person={entry.person} size={40} />
+                        </div>
+                        <div className="vc-add-copy">
+                          <strong>{entry.person?.name || "Participant"}</strong>
+                          <small>
+                            {entry.status === "joined"
+                              ? "In call"
+                              : entry.status === "ringing"
+                                ? "Ringing…"
+                                : "No answer / Left"}
+                          </small>
+                        </div>
+                        {entry.status === "missed" ? (
+                          <button
+                            type="button"
+                            className="vc-add-btn"
+                            onClick={() => inviteToCall(entry.person)}
+                          >
+                            Ring
+                          </button>
+                        ) : (
+                          <span
+                            className={`vc-manage-status ${entry.status === "joined" ? "is-joined" : "is-ringing"}`}
+                          >
+                            {entry.status === "joined" ? "Connected" : "Ringing"}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="vc-manage-label">Add people</div>
                 {addLoading ? (
                   <p className="vc-add-empty">Loading contacts…</p>
                 ) : filteredAddContacts.length > 0 ? (
@@ -3714,14 +4504,7 @@ export function CallsProvider({ children }) {
                       <button
                         type="button"
                         className="vc-add-btn"
-                        onClick={() => {
-                          setAddOpen(false);
-                          store.dispatch(
-                            toast(
-                              `Group call invite coming soon for ${row.user?.name || "contact"}`,
-                            ),
-                          );
-                        }}
+                        onClick={() => inviteToCall(row.user)}
                       >
                         Add
                       </button>
@@ -3730,7 +4513,7 @@ export function CallsProvider({ children }) {
                 ) : (
                   <p className="vc-add-empty">
                     {addContacts.length === 0
-                      ? "No other connected contacts found."
+                      ? "No other contacts available to add."
                       : "No matching contacts found."}
                   </p>
                 )}
@@ -3739,6 +4522,6 @@ export function CallsProvider({ children }) {
           </motion.div>
         )}
       </AnimatePresence>
-    </Context.Provider>
+    </CallsContext.Provider>
   );
 }

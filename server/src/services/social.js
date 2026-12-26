@@ -21,6 +21,9 @@ export function realtimeReady() {
 export function userOnline(user) {
   return Boolean(io?.sockets.adapter.rooms.get(`user:${user}`)?.size);
 }
+export function sessionOnline(session) {
+  return Boolean(session && io?.sockets.adapter.rooms.get(`session:${session}`)?.size);
+}
 export function emitUser(user, event, data) {
   io?.to(`user:${user}`).emit(event, data);
 }
@@ -96,6 +99,31 @@ export async function connected(a, b) {
     await Connection.exists({ pair: pair(a, b), state: "accepted" }),
   );
 }
+export async function sharedGroup(a, b) {
+  if (String(a) === String(b)) return false;
+  const myGroups = await Member.find({ user: a }).distinct("conversation");
+  if (!myGroups.length) return false;
+  const groupConvs = await Conversation.find({
+    _id: { $in: myGroups },
+    type: "group",
+    restricted: { $ne: true },
+  }).distinct("_id");
+  if (!groupConvs.length) return false;
+  return Boolean(
+    await Member.exists({ conversation: { $in: groupConvs }, user: b }),
+  );
+}
+export async function canDirectMessage(senderId, recipientId) {
+  if (String(senderId) === String(recipientId)) return false;
+  if (await blocked(senderId, recipientId)) return false;
+  if (await connected(senderId, recipientId)) return true;
+  const target = await User.findById(recipientId);
+  if (!target || target.status !== "active" || !target.emailVerified)
+    return false;
+  if ((target.privacy?.groupMessages || "everyone") !== "everyone")
+    return false;
+  return sharedGroup(senderId, recipientId);
+}
 export async function allowed(a, b, preference) {
   if (String(a) === String(b) || (await blocked(a, b))) return false;
   const target = await User.findById(b);
@@ -106,7 +134,11 @@ export async function allowed(a, b, preference) {
     (target.privacy[preference] === "connections" && (await connected(a, b)))
   );
 }
-export async function visibleUser(viewer, target) {
+export async function visibleUser(
+  viewer,
+  target,
+  { inSharedGroup = false } = {},
+) {
   if (
     !target ||
     target.status !== "active" ||
@@ -116,9 +148,13 @@ export async function visibleUser(viewer, target) {
     return null;
   const isConnection =
     String(viewer) === target.id || (await connected(viewer, target.id));
+  const isGroupPeer =
+    inSharedGroup && !(await blocked(viewer, target.id));
   const can = (key) =>
     target.privacy[key] === "everyone" ||
-    (target.privacy[key] === "connections" && isConnection) ||
+    (target.privacy[key] === "connections" &&
+      (isConnection ||
+        (isGroupPeer && (key === "avatar" || key === "about")))) ||
     String(viewer) === target.id;
   return {
     ...publicUser(target),
@@ -153,32 +189,49 @@ export async function requireMember(user, conversationId, action) {
     if (
       !other ||
       (await blocked(user, other.user)) ||
-      !(await connected(user, other.user))
+      !(await canDirectMessage(user, other.user))
     )
       fail(403, "Messaging unavailable");
   }
   return { membership, conversation };
 }
 export async function directConversation(user, other) {
-  if (!(await connected(user, other)) || (await blocked(user, other)))
-    fail(403, "Connect with this person first");
+  if (!(await canDirectMessage(user, other))) {
+    const isBlocked = await blocked(user, other);
+    fail(
+      403,
+      isBlocked
+        ? "Conversation unavailable"
+        : "Only accepted connections can message this user directly",
+    );
+  }
   const key = pair(user, other);
   const conversation = await Conversation.findOneAndUpdate(
     { pair: key },
     { $setOnInsert: { type: "direct", pair: key, creator: user } },
     { upsert: true, returnDocument: "after" },
   );
-  await Member.bulkWrite(
-    [user, other].map((member) => ({
+  await Member.bulkWrite([
+    {
       updateOne: {
-        filter: { conversation: conversation.id, user: member },
+        filter: { conversation: conversation.id, user },
         update: {
-          $setOnInsert: { conversation: conversation.id, user: member },
+          $setOnInsert: { conversation: conversation.id, user },
+          $set: { deleted: false },
         },
         upsert: true,
       },
-    })),
-  );
+    },
+    {
+      updateOne: {
+        filter: { conversation: conversation.id, user: other },
+        update: {
+          $setOnInsert: { conversation: conversation.id, user: other },
+        },
+        upsert: true,
+      },
+    },
+  ]);
   return conversation;
 }
 export async function broadcastConversation(conversation, event, data) {

@@ -42,6 +42,7 @@ export function MessageTimeline({
   searchQuery,
   isGroup,
   typingUser,
+  onOpenProfile,
 }) {
   return (
     <div className="chat-thread">
@@ -102,12 +103,16 @@ export function MessageTimeline({
                 new Date(prev.createdAt).toDateString();
             const sameAsPrev =
               !newDay &&
+              !row.system &&
+              !prev?.system &&
               row.kind === "message" &&
               prev?.kind === "message" &&
               senderKey(prev) === senderKey(row) &&
               new Date(row.createdAt) - new Date(prev.createdAt) < 5 * 60_000;
             const sameAsNext =
               next &&
+              !row.system &&
+              !next.system &&
               new Date(next.createdAt).toDateString() ===
                 new Date(row.createdAt).toDateString() &&
               row.kind === "message" &&
@@ -128,8 +133,24 @@ export function MessageTimeline({
                   <CallRow
                     call={row}
                     userId={user._id}
-                    redial={() => onRedial(row.type, conversation.peer)}
+                    redial={() =>
+                      onRedial(
+                        row.type,
+                        conversation.type === "group"
+                          ? {
+                              _id: conversation._id,
+                              name: conversation.name,
+                              avatar: conversation.avatar,
+                              group: true,
+                            }
+                          : conversation.peer,
+                      )
+                    }
                   />
+                ) : row.system ? (
+                  <div className="system-message-row" role="status">
+                    <span className="system-message-pill">{row.text}</span>
+                  </div>
                 ) : (
                   <MessageBubble
                     message={row}
@@ -154,6 +175,15 @@ export function MessageTimeline({
                     showMeta={!sameAsNext}
                     isGrouped={sameAsPrev}
                     searchQuery={searchQuery}
+                    isGroup={isGroup}
+                    expectedRecipients={
+                      isGroup
+                        ? typeof conversation?.memberCount === "number"
+                          ? Math.max(0, conversation.memberCount - 1)
+                          : undefined
+                        : 1
+                    }
+                    onOpenProfile={onOpenProfile}
                   />
                 )}
               </React.Fragment>

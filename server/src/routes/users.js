@@ -31,12 +31,14 @@ import {
 import {
   allowed,
   blocked,
+  canDirectMessage,
   connected,
   directConversation,
   emitSession,
   emitUser,
   notify,
   requireMember,
+  sharedGroup,
   visibleUser,
 } from "../services/social.js";
 import { consumeChallenge, issueChallenge } from "./auth.js";
@@ -60,6 +62,7 @@ const profile = z.object({
       requests: visibility,
       calls: visibility,
       groups: visibility,
+      groupMessages: z.enum(["everyone", "connections"]),
       receipts: z.boolean(),
     })
     .partial()
@@ -214,6 +217,48 @@ userRouter.get("/profile/:username", async (req, res) => {
   if (!visible) fail(404, "Profile not found");
   res.json(visible);
 });
+userRouter.get("/card/:id", async (req, res) => {
+  const targetId = objectId.parse(req.params.id);
+  const target = await User.findById(targetId);
+  const inGroup = await sharedGroup(req.user.id, targetId);
+  const visible = await visibleUser(req.user.id, target, {
+    inSharedGroup: inGroup,
+  });
+  if (!visible) fail(404, "Profile not found");
+  if (targetId === req.user.id) {
+    return res.json({
+      user: visible,
+      self: true,
+      canMessage: false,
+      canCall: false,
+      canRequest: false,
+      sharedGroup: false,
+      connection: null,
+    });
+  }
+  const [connRow, canMessage, canCall, canRequest] = await Promise.all([
+    Connection.findOne({ pair: pair(req.user.id, targetId) }).lean(),
+    canDirectMessage(req.user.id, targetId),
+    allowed(req.user.id, targetId, "calls"),
+    allowed(req.user.id, targetId, "requests"),
+  ]);
+  res.json({
+    user: visible,
+    self: false,
+    sharedGroup: inGroup,
+    canMessage,
+    canCall,
+    canRequest,
+    groupMessagesPolicy: target.privacy?.groupMessages || "everyone",
+    connection: connRow
+      ? {
+          _id: String(connRow._id),
+          state: connRow.state,
+          incoming: String(connRow.requester) !== req.user.id,
+        }
+      : null,
+  });
+});
 userRouter.get("/connections", async (req, res) => {
   const rows = await Connection.find({ users: req.user.id })
     .sort({ updatedAt: -1 })
@@ -273,8 +318,10 @@ userRouter.patch("/connections/:id", async (req, res) => {
   if (!row || String(row.requester) === req.user.id)
     fail(403, "Request unavailable");
   const action = z.enum(["accept", "reject"]).parse(req.body.action);
-  if (action === "reject") await row.deleteOne();
-  else {
+  if (action === "reject") {
+    await row.deleteOne();
+    emitUser(row.requester, "connection", { id: row.id, action: "reject" });
+  } else {
     if (await blocked(req.user.id, row.requester))
       fail(403, "Request unavailable");
     await Connection.updateOne(
@@ -288,14 +335,22 @@ userRouter.patch("/connections/:id", async (req, res) => {
       `${req.user.name} accepted your request`,
       "/app/connections",
     );
+    emitUser(row.requester, "connection", { id: row.id, action: "accept" });
   }
+  emitUser(req.user.id, "connection", { id: row.id, action });
   res.json({ success: true });
 });
 userRouter.delete("/connections/:id", async (req, res) => {
-  await Connection.deleteOne({
+  const existing = await Connection.findOne({
     _id: objectId.parse(req.params.id),
     users: req.user.id,
   });
+  if (existing) {
+    await existing.deleteOne();
+    const other = existing.users.find((id) => String(id) !== req.user.id);
+    if (other) emitUser(other, "connection", { id: existing.id, action: "delete" });
+    emitUser(req.user.id, "connection", { id: existing.id, action: "delete" });
+  }
   res.json({ success: true });
 });
 userRouter.get("/blocks", async (req, res) =>

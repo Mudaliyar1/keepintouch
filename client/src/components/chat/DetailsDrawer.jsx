@@ -1,28 +1,39 @@
 import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AlertCircle,
   ArrowLeft,
+  Bell,
+  BellOff,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   Flag,
+  History,
   LoaderCircle,
   LogOut,
-  Mic,
   Pencil,
   Phone,
   Play,
   Search,
   ShieldBan,
+  ShieldCheck,
+  ShieldMinus,
   Trash2,
   UserPlus,
-  Users,
   Video,
   X,
 } from "lucide-react";
 import { request, showError } from "../../store";
 import { Avatar } from "../common";
-import { fileExtLabel, isPdfMedia, nameOf } from "./chatUtils";
+import {
+  fileExtLabel,
+  formatFileSize,
+  isPdfMedia,
+  isVoiceMedia,
+  nameOf,
+} from "./chatUtils";
 
 function MediaThumb({ media, onOpenImage, onOpenVideo, onOpenDocument }) {
   const [url, setUrl] = useState("");
@@ -40,7 +51,6 @@ function MediaThumb({ media, onOpenImage, onOpenVideo, onOpenDocument }) {
   }, [media._id]);
 
   const isImg = media.mime?.startsWith("image/");
-  const isAudio = media.mime?.startsWith("audio/") || media.category === "voice";
   const isVideo = media.mime?.startsWith("video/");
   const isPdf = isPdfMedia(media);
 
@@ -78,7 +88,7 @@ function MediaThumb({ media, onOpenImage, onOpenVideo, onOpenDocument }) {
           })
         }
       >
-        <video src={url} muted playsInline preload="metadata" />
+        <video src={`${url}#t=0.1`} muted playsInline preload="metadata" />
         <span className="media-thumb-play-badge" aria-hidden="true">
           <Play
             size={14}
@@ -95,8 +105,8 @@ function MediaThumb({ media, onOpenImage, onOpenVideo, onOpenDocument }) {
     if (opening) return;
     setOpening(true);
     try {
-      const data = await request("get", `/media/${media._id}`);
-      const signedUrl = data.url;
+      const signedUrl =
+        url || (await request("get", `/media/${media._id}`))?.url;
       if (!signedUrl) return;
       if (isPdf) {
         onOpenDocument?.({
@@ -119,20 +129,25 @@ function MediaThumb({ media, onOpenImage, onOpenVideo, onOpenDocument }) {
   return (
     <button
       type="button"
-      className="media-thumb-tile is-doc-tile"
+      className="shared-doc-row"
       title={media.filename}
       aria-label={`Open ${media.filename || "document"}`}
       onClick={handleOpenFile}
       disabled={opening}
     >
-      {opening ? (
-        <LoaderCircle size={18} className="spin" />
-      ) : isAudio ? (
-        <Mic size={20} />
-      ) : (
-        <FileText size={20} />
-      )}
-      {!isAudio && <small>{fileExtLabel(media)}</small>}
+      <span className="shared-doc-badge">
+        {opening ? (
+          <LoaderCircle size={15} className="spin" />
+        ) : (
+          <FileText size={16} />
+        )}
+        <small>{fileExtLabel(media)}</small>
+      </span>
+      <span className="shared-doc-meta">
+        <strong>{media.filename || "Document"}</strong>
+        <small>{formatFileSize(media.bytes || media.size) || fileExtLabel(media)}</small>
+      </span>
+      <Download size={15} className="shared-doc-action" />
     </button>
   );
 }
@@ -144,6 +159,11 @@ export function DetailsDrawer({
   shared,
   groupMembers,
   directDisconnected,
+  muted = false,
+  muteLabel = "",
+  infoNotice = "",
+  onDismissInfoNotice,
+  onToggleMute,
   onClose,
   onOpenImage,
   onOpenVideo,
@@ -158,12 +178,17 @@ export function DetailsDrawer({
   onAddMember,
   onCopyInvite,
   onEditGroup,
+  onViewMemberChanges,
   onLeaveGroup,
+  onOpenHeroAvatar,
+  onOpenMemberProfile,
 }) {
   const [showAllMedia, setShowAllMedia] = useState(false);
+  const [sharedTab, setSharedTab] = useState("all");
 
   useEffect(() => {
     setShowAllMedia(false);
+    setSharedTab("all");
   }, [conversation?._id, open]);
 
   useEffect(() => {
@@ -175,9 +200,28 @@ export function DetailsDrawer({
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  const attachments = shared?.data?.attachments || [];
+  const rawAttachments = (shared?.data?.attachments || []).filter(
+    (item) => item && !isVoiceMedia(item),
+  );
+  const photos = rawAttachments.filter((item) => item.mime?.startsWith("image/"));
+  const videos = rawAttachments.filter((item) => item.mime?.startsWith("video/"));
+  const docs = rawAttachments.filter(
+    (item) =>
+      !item.mime?.startsWith("image/") && !item.mime?.startsWith("video/"),
+  );
+  const visualMedia = rawAttachments.filter(
+    (item) =>
+      item.mime?.startsWith("image/") || item.mime?.startsWith("video/"),
+  );
   const links = shared?.data?.links || [];
-  const visibleMedia = showAllMedia ? attachments : attachments.slice(0, 6);
+  const totalShared = rawAttachments.length + links.length;
+  const limit = showAllMedia ? Infinity : 6;
+  const callDisabled =
+    conversation?.type === "direct"
+      ? directDisconnected
+      : Boolean(conversation?.activeCall) ||
+        (conversation?.permissions?.send === "admins" &&
+          conversation?.settings?.role !== "admin");
 
   return (
     <AnimatePresence>
@@ -215,15 +259,35 @@ export function DetailsDrawer({
               </div>
             </header>
 
+            {infoNotice && (
+              <div className="info-inline-banner" role="alert">
+                <AlertCircle size={16} />
+                <span>{infoNotice}</span>
+                <button
+                  type="button"
+                  onClick={onDismissInfoNotice}
+                  aria-label="Dismiss notice"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            )}
+
             <div className="info-drawer-scroll">
               {/* Profile Hero Card */}
               <section className="info-hero-card">
-                <div className="info-hero-avatar">
+                <button
+                  type="button"
+                  className="info-hero-avatar is-clickable"
+                  onClick={() => onOpenHeroAvatar?.()}
+                  aria-label="View profile photo"
+                  title="View photo"
+                >
                   <Avatar
                     person={conversation.peer || conversation}
                     size={84}
                   />
-                </div>
+                </button>
                 <h3>{nameOf(conversation)}</h3>
                 {conversation.peer?.username && (
                   <span className="info-handle-pill">
@@ -237,12 +301,12 @@ export function DetailsDrawer({
                 )}
 
                 <div className="info-quick-actions">
-                  {conversation.type === "direct" && (
+                  {["direct", "group"].includes(conversation.type) && (
                     <>
                       <button
                         type="button"
                         className="info-action-pill"
-                        disabled={directDisconnected}
+                        disabled={callDisabled}
                         onClick={() => onStartCall("voice")}
                       >
                         <span className="info-action-circle">
@@ -253,7 +317,7 @@ export function DetailsDrawer({
                       <button
                         type="button"
                         className="info-action-pill"
-                        disabled={directDisconnected}
+                        disabled={callDisabled}
                         onClick={() => onStartCall("video")}
                       >
                         <span className="info-action-circle">
@@ -280,11 +344,13 @@ export function DetailsDrawer({
               </section>
 
               {/* Shared Media & Links Card */}
-              {(attachments.length > 0 || links.length > 0) && (
+              {totalShared > 0 && (
                 <section className="info-card">
                   <div className="info-card-head">
                     <h4>Shared media & links</h4>
-                    {attachments.length > 6 && (
+                    {(visualMedia.length > 6 ||
+                      docs.length > 4 ||
+                      links.length > 4) && (
                       <button
                         type="button"
                         className="text-link info-see-all"
@@ -295,40 +361,138 @@ export function DetailsDrawer({
                     )}
                   </div>
 
-                  {attachments.length > 0 && (
-                    <div className="info-media-grid">
-                      {visibleMedia.map((media, index) => (
-                        <MediaThumb
-                          key={`${media._id}-${index}`}
-                          media={media}
-                          onOpenImage={onOpenImage}
-                          onOpenVideo={onOpenVideo}
-                          onOpenDocument={onOpenDocument}
-                        />
-                      ))}
-                    </div>
-                  )}
+                  <div className="shared-tabs" role="tablist">
+                    {[
+                      ["all", "All", totalShared],
+                      ["photos", "Photos", photos.length],
+                      ["videos", "Videos", videos.length],
+                      ["docs", "Docs", docs.length],
+                      ["links", "Links", links.length],
+                    ].map(([key, label, count]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={sharedTab === key}
+                        className={`shared-tab ${sharedTab === key ? "is-active" : ""}`}
+                        onClick={() => setSharedTab(key)}
+                      >
+                        <span>{label}</span>
+                        {count > 0 && <small>{count}</small>}
+                      </button>
+                    ))}
+                  </div>
 
-                  {links.length > 0 && (
-                    <div className="info-links-list">
-                      {links
-                        .slice(0, showAllMedia ? links.length : 4)
-                        .map((link) => (
-                          <a
-                            className="info-link-row"
-                            key={link}
-                            href={link}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            <ExternalLink size={14} />
-                            <span>{link}</span>
-                          </a>
+                  {(sharedTab === "all" ||
+                    sharedTab === "photos" ||
+                    sharedTab === "videos") && (() => {
+                    const gridItems =
+                      sharedTab === "photos"
+                        ? photos
+                        : sharedTab === "videos"
+                          ? videos
+                          : visualMedia;
+                    if (!gridItems.length) {
+                      return sharedTab !== "all" ? (
+                        <p className="shared-empty">
+                          No {sharedTab} shared yet.
+                        </p>
+                      ) : null;
+                    }
+                    return (
+                      <div className="info-media-grid">
+                        {gridItems.slice(0, limit).map((media, index) => (
+                          <MediaThumb
+                            key={`${media._id}-${index}`}
+                            media={media}
+                            onOpenImage={onOpenImage}
+                            onOpenVideo={onOpenVideo}
+                            onOpenDocument={onOpenDocument}
+                          />
                         ))}
-                    </div>
-                  )}
+                      </div>
+                    );
+                  })()}
+
+                  {(sharedTab === "all" || sharedTab === "docs") &&
+                    (docs.length ? (
+                      <div className="shared-doc-list">
+                        {docs
+                          .slice(0, showAllMedia || sharedTab === "docs" ? docs.length : 3)
+                          .map((media, index) => (
+                            <MediaThumb
+                              key={`doc-${media._id}-${index}`}
+                              media={media}
+                              onOpenDocument={onOpenDocument}
+                            />
+                          ))}
+                      </div>
+                    ) : (
+                      sharedTab === "docs" && (
+                        <p className="shared-empty">No documents shared yet.</p>
+                      )
+                    ))}
+
+                  {(sharedTab === "all" || sharedTab === "links") &&
+                    (links.length ? (
+                      <div className="info-links-list">
+                        {links
+                          .slice(0, showAllMedia || sharedTab === "links" ? links.length : 4)
+                          .map((link) => (
+                            <a
+                              className="info-link-row"
+                              key={link}
+                              href={link}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              <ExternalLink size={14} />
+                              <span>{link}</span>
+                            </a>
+                          ))}
+                      </div>
+                    ) : (
+                      sharedTab === "links" && (
+                        <p className="shared-empty">No links shared yet.</p>
+                      )
+                    ))}
                 </section>
               )}
+
+              {/* Notifications Card (Direct & Group: Members & Admins) */}
+              <section className="info-card">
+                <div
+                  className="info-toggle-row"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onToggleMute?.()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onToggleMute?.();
+                    }
+                  }}
+                >
+                  <div className="info-toggle-label">
+                    <span className="info-row-icon">
+                      {muted ? <BellOff size={15} /> : <Bell size={15} />}
+                    </span>
+                    <div>
+                      <div>Mute notifications</div>
+                      <small style={{ color: "var(--obsidian-muted)", fontSize: 11 }}>
+                        {muted ? muteLabel || "Muted" : "Notifications on"}
+                      </small>
+                    </div>
+                  </div>
+                  <span
+                    className={`kit-switch ${muted ? "is-on" : ""}`}
+                    aria-checked={muted}
+                    role="switch"
+                  >
+                    <span className="kit-switch-thumb" />
+                  </span>
+                </div>
+              </section>
 
               {/* Group Members Card */}
               {conversation.type === "group" && (
@@ -338,32 +502,81 @@ export function DetailsDrawer({
                   </div>
                   <div className="detail-members">
                     {groupMembers.data.map((row) => (
-                      <div className="mini-person" key={row.user._id}>
+                      <div
+                        className="mini-person is-clickable"
+                        key={row.user._id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => onOpenMemberProfile?.(row)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            onOpenMemberProfile?.(row);
+                          }
+                        }}
+                      >
                         <Avatar person={row.user} size={36} />
-                        <span>
-                          <strong>{row.user.name}</strong>
-                          <small>{row.role}</small>
+                        <span className="mini-person-meta">
+                          <strong>
+                            {row.user.name}
+                            {row.role === "admin" && (
+                              <span className="member-admin-badge">Admin</span>
+                            )}
+                          </strong>
+                          <small>
+                            {row.user._id === user._id
+                              ? "You"
+                              : row.user.username
+                                ? `@${row.user.username}`
+                                : row.role === "admin"
+                                  ? "Group admin"
+                                  : "Member"}
+                          </small>
                         </span>
                         {conversation.settings.role === "admin" &&
                           row.user._id !== user._id && (
-                            <>
+                            <div
+                              className="member-row-actions"
+                              onClick={(event) => event.stopPropagation()}
+                            >
                               <button
                                 type="button"
-                                className="icon-button"
-                                onClick={() => onChangeRole(row)}
-                                title="Change role"
+                                className="member-role-btn"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  onChangeRole(row);
+                                }}
+                                title={
+                                  row.role === "admin"
+                                    ? "Change role to member"
+                                    : "Promote to group admin"
+                                }
                               >
-                                <Users size={15} />
+                                {row.role === "admin" ? (
+                                  <>
+                                    <ShieldMinus size={13} />
+                                    <span>Remove admin</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ShieldCheck size={13} />
+                                    <span>Make admin</span>
+                                  </>
+                                )}
                               </button>
                               <button
                                 type="button"
                                 className="icon-button"
-                                onClick={() => onRemoveMember(row)}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  onRemoveMember(row);
+                                }}
                                 aria-label="Remove member"
+                                title="Remove from group"
                               >
                                 <X size={15} />
                               </button>
-                            </>
+                            </div>
                           )}
                       </div>
                     ))}
@@ -389,6 +602,13 @@ export function DetailsDrawer({
                       onClick={onEditGroup}
                     >
                       <Pencil size={15} /> Group info & permissions
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline w-100"
+                      onClick={onViewMemberChanges}
+                    >
+                      <History size={15} /> View member changes
                     </button>
                     <button
                       type="button"

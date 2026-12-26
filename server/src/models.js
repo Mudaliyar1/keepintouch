@@ -50,6 +50,11 @@ export const User = model(
       requests: { ...privacy, default: "everyone" },
       calls: privacy,
       groups: privacy,
+      groupMessages: {
+        type: String,
+        enum: ["everyone", "connections"],
+        default: "everyone",
+      },
       receipts: { type: Boolean, default: true },
     },
     notifications: {
@@ -139,7 +144,9 @@ export const Member = model(
     archived: Boolean,
     muted: Boolean,
     unread: Boolean,
+    deleted: { type: Boolean, default: false },
     clearedAt: Date,
+    historyFrom: Date,
     readAt: Date,
   },
   [
@@ -157,6 +164,8 @@ export const Message = model(
     media: id("Media"),
     replyTo: id("Message"),
     forwarded: Boolean,
+    system: { type: Boolean, default: false },
+    visibleTo: [id("User")],
     editedAt: Date,
     deletedAt: Date,
     hiddenBy: [id("User")],
@@ -166,6 +175,21 @@ export const Message = model(
     [{ sender: 1, clientId: 1 }, { unique: true }],
     [{ conversation: 1, _id: -1 }, {}],
   ],
+);
+export const GroupEvent = model(
+  "GroupEvent",
+  {
+    conversation: id("Conversation"),
+    type: {
+      type: String,
+      enum: ["created", "added", "left", "removed", "promoted", "demoted"],
+      required: true,
+    },
+    actor: id("User"),
+    target: id("User"),
+    text: String,
+  },
+  [[{ conversation: 1, _id: -1 }, {}]],
 );
 export const Receipt = model(
   "Receipt",
