@@ -95,6 +95,8 @@ export const Session = model("Session", {
   revokedAt: Date,
   remember: Boolean,
   pwa: { type: Boolean, default: false },
+  apk: { type: Boolean, default: false },
+  primary: { type: Boolean, default: false },
   socketOnline: { type: Boolean, default: false },
   socketInstance: String,
   socketSeenAt: Date,

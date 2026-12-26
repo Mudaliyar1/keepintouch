@@ -1780,19 +1780,39 @@ export function UserSettings() {
 
               {tab === "sessions" && (
                 <>
-                  {sessions.data.map((row) => (
-                    <div className="setting-row" key={row._id}>
-                      <div>
-                        <strong>
-                          {row.current ? "Current device" : "Device session"}
-                        </strong>
-                        <p>{row.device}</p>
-                        <small>{dateText(row.createdAt)}</small>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-outline kit-dark-outline"
-                        disabled={row.current}
+                  {sessions.data.map((row) => {
+                    const currentIsPrimary = sessions.data.some(
+                      (s) => s.current && s.primary,
+                    );
+                    const badge = row.primary
+                      ? "Primary · Android App"
+                      : row.apk
+                        ? "Android App"
+                        : row.pwa
+                          ? "Installed PWA"
+                          : "Web";
+                    return (
+                      <div className="setting-row" key={row._id}>
+                        <div>
+                          <strong>
+                            {row.current
+                              ? `Current device (${badge})`
+                              : badge}
+                          </strong>
+                          <p>{row.device}</p>
+                          <small>{dateText(row.createdAt)}</small>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-outline kit-dark-outline"
+                          disabled={
+                            row.current || (row.primary && !currentIsPrimary)
+                          }
+                          title={
+                            row.primary && !currentIsPrimary
+                              ? "Primary Android app session cannot be revoked from secondary devices"
+                              : undefined
+                          }
                         onClick={() =>
                           action(
                             "delete",
@@ -1805,7 +1825,8 @@ export function UserSettings() {
                         Revoke
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                   <div className="button-row mt-3">
                     <button
                       type="button"

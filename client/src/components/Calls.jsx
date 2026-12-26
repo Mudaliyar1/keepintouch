@@ -293,6 +293,56 @@ export function CallsProvider({ children }) {
   const [remotePeers, setRemotePeers] = useState([]);
   const [remoteTrackTick, setRemoteTrackTick] = useState(0);
   const pipAudioRef = useRef(null);
+
+  useEffect(() => {
+    const bridge = window.Capacitor?.Plugins?.CallBridge;
+    if (!bridge) return;
+    if (
+      call &&
+      !call.otherDevice &&
+      (call.status === "ringing" || call.status === "answered")
+    ) {
+      const peerName = call.group
+        ? call.conversationName || "Group call"
+        : call.peer?.name || "Your contact";
+      bridge
+        .startCall({
+          peerName,
+          callType: call.type === "video" ? "video" : "voice",
+          status: call.status,
+        })
+        .catch(() => {});
+    } else {
+      bridge.stopCall().catch(() => {});
+    }
+  }, [
+    call?._id,
+    call?.status,
+    call?.type,
+    call?.otherDevice,
+    call?.group,
+    call?.conversationName,
+    call?.peer?.name,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      window.Capacitor?.Plugins?.CallBridge?.stopCall?.().catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    window.__kitMinimizeActiveCall = () => {
+      if (current.current && !minimized) {
+        setMinimized(true);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete window.__kitMinimizeActiveCall;
+    };
+  }, [minimized]);
   const remoteAudioRef = useRef(null);
   const remoteAudioRefs = useRef({});
   const selectedOutputIdRef = useRef("");
@@ -651,6 +701,9 @@ export function CallsProvider({ children }) {
     setAudioRoute(routeKey);
     const isSpeaker = routeKey === "speaker";
     setSpeakerOn(isSpeaker);
+    window.Capacitor?.Plugins?.CallBridge?.setSpeaker?.({
+      speaker: isSpeaker,
+    }).catch(() => {});
 
     const outputs = await refreshAudioOutputs();
     const targetId = resolveOutputDeviceId(

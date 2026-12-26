@@ -1362,6 +1362,70 @@ test(
           .status,
         401,
       );
+      const apkLogin = await req("post", "/auth/login", {
+        identifier: "bob",
+        password: "DifferentPass123!",
+        pwa: true,
+        apk: true,
+      });
+      assert.equal(apkLogin.status, 200);
+      assert.ok(apkLogin.data.refreshToken);
+      const secWeb = await req("post", "/auth/login", {
+        identifier: "bob",
+        password: "DifferentPass123!",
+      });
+      assert.equal(secWeb.status, 200);
+      const apkSessions = await req(
+        "get",
+        "/users/sessions",
+        undefined,
+        apkLogin.data.accessToken,
+      );
+      const primarySession = apkSessions.data.find((s) => s.current);
+      assert.equal(primarySession.apk, true);
+      assert.equal(primarySession.primary, true);
+      assert.equal(primarySession.pwa, true);
+      assert.equal(
+        (
+          await req(
+            "delete",
+            `/users/sessions/${primarySession._id}`,
+            undefined,
+            secWeb.data.accessToken,
+          )
+        ).status,
+        403,
+      );
+      assert.equal(
+        (await req("post", "/auth/logout-all", {}, secWeb.data.accessToken))
+          .status,
+        200,
+      );
+      assert.equal(
+        (await req("get", "/users/me", undefined, secWeb.data.accessToken))
+          .status,
+        401,
+      );
+      assert.equal(
+        (await req("get", "/users/me", undefined, apkLogin.data.accessToken))
+          .status,
+        200,
+      );
+      const apkRefresh = await req("post", "/auth/refresh", {
+        pwa: true,
+        apk: true,
+        refreshToken: apkLogin.data.refreshToken,
+      });
+      assert.equal(apkRefresh.status, 200);
+      const afterApkRefresh = await req(
+        "get",
+        "/users/sessions",
+        undefined,
+        apkRefresh.data.accessToken,
+      );
+      const refreshedPrimary = afterApkRefresh.data.find((s) => s.current);
+      assert.equal(refreshedPrimary.apk, true);
+      assert.equal(refreshedPrimary.primary, true);
       await req("post", "/auth/logout", {}, aToken);
       assert.equal(
         (await req("get", "/users/me", undefined, aToken)).status,

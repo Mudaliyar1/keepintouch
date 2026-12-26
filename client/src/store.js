@@ -19,7 +19,7 @@ export function isPwaStandalone() {
   );
 }
 
-function readCachedPwaUser() {
+export function readCachedPwaUser() {
   if (!isPwaStandalone()) return null;
   try {
     const raw = localStorage.getItem(PWA_USER_KEY);
@@ -58,12 +58,15 @@ function writeCachedPwaRefresh(refreshToken) {
   } catch {}
 }
 
+const initialCachedRefresh = readCachedPwaRefresh();
+const initialCachedUser = initialCachedRefresh ? readCachedPwaUser() : null;
+
 const slice = createSlice({
   name: "app",
   initialState: {
-    user: null,
+    user: initialCachedUser,
     token: null,
-    ready: false,
+    ready: Boolean(initialCachedUser),
     theme: localStorage.getItem("kit-theme") || "system",
     toast: "",
     settings: {},
@@ -171,10 +174,11 @@ export const lastRefreshAt = () => lastRefreshed;
 export async function refresh() {
   const requestRefresh = () => {
     const pwa = isPwaStandalone();
+    const apk = isNativeAndroidApp();
     const cachedRefresh = pwa ? readCachedPwaRefresh() : "";
     return api.post(
       "/auth/refresh",
-      { pwa, ...(cachedRefresh ? { refreshToken: cachedRefresh } : {}) },
+      { pwa, apk, ...(cachedRefresh ? { refreshToken: cachedRefresh } : {}) },
       { skipRefresh: true, timeout: 45000 },
     );
   };

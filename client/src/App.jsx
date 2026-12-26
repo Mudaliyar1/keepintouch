@@ -49,6 +49,8 @@ const AdminModule = lazy(() =>
 );
 import {
   clearSession,
+  isNativeAndroidApp,
+  isPwaStandalone,
   profile,
   refresh,
   session,
@@ -182,10 +184,41 @@ function Runtime() {
   const locationPath = useRef(location.pathname);
   locationPath.current = location.pathname;
   useEffect(() => {
-    refresh().catch(() => dispatch(session(null)));
+    refresh().catch(() => {});
     request("get", "/public/settings")
       .then((value) => dispatch(updateSettings(value)))
       .catch(() => {});
+  }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle(
+      "is-native-apk",
+      isNativeAndroidApp(),
+    );
+    window.__kitHandleBack = () => {
+      if (window.__kitMinimizeActiveCall?.()) return true;
+      const path = window.location.pathname || "";
+      if (
+        path.startsWith("/app/") &&
+        path !== "/app/chats" &&
+        window.history.length > 1
+      ) {
+        window.history.back();
+        return true;
+      }
+      return false;
+    };
+    const onResumeRefresh = () => {
+      if (document.visibilityState === "visible" && isPwaStandalone()) {
+        refresh().catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onResumeRefresh);
+    window.addEventListener("online", onResumeRefresh);
+    return () => {
+      delete window.__kitHandleBack;
+      document.removeEventListener("visibilitychange", onResumeRefresh);
+      window.removeEventListener("online", onResumeRefresh);
+    };
   }, []);
   useEffect(() => {
     if (user?._id && isBrowserNotificationsEnabled()) {

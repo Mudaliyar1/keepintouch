@@ -152,16 +152,31 @@ function refreshToken(sessionId) {
   return `${nonce}.${hash(`${sessionId}:${nonce}`)}`;
 }
 
-async function newSession(user, req, res, remember = false, pwa = false) {
-  const persistent = Boolean(pwa);
+async function newSession(user, req, res, remember = false, pwa = false, apk = false) {
+  const isApk = Boolean(apk);
+  const persistent = Boolean(pwa || isApk);
   const effectiveRemember = persistent || remember;
   const duration = persistent ? 3650 * 86400000 : (remember ? 30 : 1) * 86400000;
   const cookieMaxAge = persistent ? 400 * 86400000 : remember ? duration : undefined;
+  const rawAgent = (req.get("user-agent") || "Unknown device").slice(0, 200);
+  const deviceLabel = isApk
+    ? /Android/i.test(rawAgent)
+      ? "Keep in Touch Android App (Primary)"
+      : `Keep in Touch Android App · ${rawAgent}`.slice(0, 250)
+    : rawAgent;
+  if (isApk) {
+    await Session.updateMany(
+      { user: user.id, revokedAt: null },
+      { $set: { primary: false } },
+    );
+  }
   const session = new Session({
     user: user.id,
     remember: effectiveRemember,
     pwa: persistent,
-    device: (req.get("user-agent") || "Unknown device").slice(0, 250),
+    apk: isApk,
+    primary: isApk,
+    device: deviceLabel,
     authenticatedAt: new Date(),
     expiresAt: new Date(Date.now() + duration),
   });
@@ -203,7 +218,12 @@ authRouter.post("/register", limiter, async (req, res) => {
 });
 authRouter.post("/verify", otpLimiter, async (req, res) => {
   const data = z
-    .object({ email, code: otp, pwa: z.boolean().default(false) })
+    .object({
+      email,
+      code: otp,
+      pwa: z.boolean().default(false),
+      apk: z.boolean().default(false),
+    })
     .parse(req.body);
   const user = await User.findOne({
     email: data.email,
@@ -214,7 +234,7 @@ authRouter.post("/verify", otpLimiter, async (req, res) => {
   await consumeChallenge(user, "registration", data.code);
   user.emailVerified = true;
   await user.save();
-  res.json(await newSession(user, req, res, data.pwa, data.pwa));
+  res.json(await newSession(user, req, res, data.pwa || data.apk, data.pwa || data.apk, data.apk));
 });
 authRouter.post("/resend", otpLimiter, async (req, res) => {
   const data = z
@@ -239,6 +259,7 @@ authRouter.post("/login", limiter, accountLoginLimiter, async (req, res) => {
       password: z.string().max(72),
       remember: z.boolean().default(false),
       pwa: z.boolean().default(false),
+      apk: z.boolean().default(false),
     })
     .parse(req.body);
   const identifier = data.identifier.toLowerCase();
@@ -254,7 +275,7 @@ authRouter.post("/login", limiter, accountLoginLimiter, async (req, res) => {
   if (!user.emailVerified) fail(403, "Verify your email before signing in");
   if (user.role === "admin")
     await Audit.create({ actor: user.id, action: "admin login" });
-  res.json(await newSession(user, req, res, data.remember, data.pwa));
+  res.json(await newSession(user, req, res, data.remember, data.pwa, data.apk));
 });
 const refreshLimiter = rateLimit({
   windowMs: 15 * 60_000,
@@ -268,8 +289,9 @@ const PWA_ROTATION_GRACE_MS = 5 * 60_000;
 
 authRouter.post("/refresh", refreshLimiter, async (req, res) => {
   const rawToken =
+    (typeof req.body?.refreshToken === "string" && req.body.refreshToken) ||
     req.cookies.kit_refresh ||
-    (typeof req.body?.refreshToken === "string" ? req.body.refreshToken : "");
+    "";
   const [sid, nonce, signature] = rawToken.split(".");
   if (
     !sid ||
@@ -304,7 +326,8 @@ authRouter.post("/refresh", refreshLimiter, async (req, res) => {
   if (!user || user.status !== "active" || !user.emailVerified)
     fail(401, "Session expired");
   const next = refreshToken(sid);
-  const isPwa = Boolean(session.pwa || req.body?.pwa);
+  const isApk = Boolean(session.apk || req.body?.apk);
+  const isPwa = Boolean(session.pwa || req.body?.pwa || isApk);
   const nextExpires = isPwa
     ? new Date(Date.now() + 3650 * 86400000)
     : session.expiresAt;
@@ -319,6 +342,7 @@ authRouter.post("/refresh", refreshLimiter, async (req, res) => {
             rotatedAt: new Date(),
             pwa: true,
             remember: true,
+            ...(isApk ? { apk: true, primary: true } : {}),
             expiresAt: nextExpires,
           }
         : {}),
@@ -389,8 +413,16 @@ authRouter.post("/logout", auth, async (req, res) => {
   res.clearCookie("kit_refresh", cookie).json({ success: true });
 });
 authRouter.post("/logout-all", auth, async (req, res) => {
-  await Session.updateMany({ user: req.user.id }, { revokedAt: new Date() });
-  await PushSubscription.deleteMany({ user: req.user.id });
+  const filter = req.session.primary
+    ? { user: req.user.id, revokedAt: null }
+    : { user: req.user.id, revokedAt: null, primary: { $ne: true } };
+  const targetIds = await Session.find(filter).distinct("_id");
+  await Session.updateMany(filter, { revokedAt: new Date() });
+  await PushSubscription.deleteMany(
+    req.session.primary
+      ? { user: req.user.id }
+      : { user: req.user.id, session: { $in: targetIds } },
+  );
   res.clearCookie("kit_refresh", cookie).json({ success: true });
 });
 authRouter.post("/reauthenticate", auth, limiter, async (req, res) => {

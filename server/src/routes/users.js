@@ -138,7 +138,7 @@ userRouter.get("/sessions", async (req, res) =>
       revokedAt: null,
       expiresAt: { $gt: new Date() },
     })
-      .select("device pwa createdAt updatedAt expiresAt")
+      .select("device pwa apk primary createdAt updatedAt expiresAt")
       .lean()
       .then((rows) =>
         rows.map((row) => ({
@@ -150,6 +150,10 @@ userRouter.get("/sessions", async (req, res) =>
 );
 userRouter.delete("/sessions/:id", async (req, res) => {
   const id = objectId.parse(req.params.id);
+  const targetSession = await Session.findOne({ _id: id, user: req.user.id });
+  if (targetSession?.primary && !req.session.primary) {
+    fail(403, "Primary Android app session cannot be logged out from another device");
+  }
   await Session.updateOne(
     { _id: id, user: req.user.id },
     { revokedAt: new Date() },
