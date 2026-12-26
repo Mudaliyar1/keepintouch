@@ -37,10 +37,12 @@ import {
   emitSession,
   emitUser,
   notify,
+  registerUserStream,
   requireMember,
   sharedGroup,
   visibleUser,
 } from "../services/social.js";
+import { findActiveIncomingCallForUser } from "./calls.js";
 import { consumeChallenge, issueChallenge } from "./auth.js";
 import { env } from "../config.js";
 
@@ -524,6 +526,34 @@ userRouter.post("/reports", async (req, res) => {
   await Report.create({ ...data, evidence, reporter: req.user.id });
   res.status(201).json({ success: true });
 });
+userRouter.get("/stream", async (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+  res.write(": connected\n\n");
+  const unregister = registerUserStream(req.user.id, req.session.id, res);
+  const ping = setInterval(() => {
+    try {
+      res.write(": ping\n\n");
+    } catch {}
+  }, 25_000);
+  ping.unref?.();
+  try {
+    const activeIncoming = await findActiveIncomingCallForUser(req.user.id);
+    if (activeIncoming) {
+      res.write(
+        `event: call:incoming\ndata: ${JSON.stringify(activeIncoming)}\n\n`,
+      );
+    }
+  } catch {}
+  req.on("close", () => {
+    clearInterval(ping);
+    unregister();
+  });
+});
+
 userRouter.get("/notifications", async (req, res) =>
   res.json(
     await Notification.find({ user: req.user.id })

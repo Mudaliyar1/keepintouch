@@ -4,7 +4,11 @@ import { useDispatch, useSelector } from "react-redux";
 import { MotionConfig } from "framer-motion";
 import { useRegisterSW } from "virtual:pwa-register/react";
 import { X } from "lucide-react";
-import { applyAppUpdate } from "./services/appUpdates";
+import {
+  applyAppUpdate,
+  checkAppUpdate,
+  getPendingNativeUpdate,
+} from "./services/appUpdates";
 import "./updates.css";
 import { Busy, ThemeManager, Toast } from "./components/common";
 import {
@@ -53,6 +57,7 @@ import {
   isPwaStandalone,
   profile,
   refresh,
+  restoreNativeAuthIfNeeded,
   session,
   socket,
   toast,
@@ -86,9 +91,8 @@ function ServiceWorker() {
   const [dismissed, setDismissed] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updateError, setUpdateError] = useState(false);
-  const nativeApp = Boolean(
-    typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.(),
-  );
+  const [nativeUpdateReady, setNativeUpdateReady] = useState(false);
+  const nativeApp = isNativeAndroidApp();
   const [pwa, setPwa] = useState(
     () =>
       nativeApp ||
@@ -131,6 +135,22 @@ function ServiceWorker() {
     };
   }, []);
   useEffect(() => {
+    if (!nativeApp) return;
+    const onOtaReady = () => {
+      checkAppUpdate()
+        .then((status) => {
+          if (status === "ready") {
+            setDismissed(false);
+            setNativeUpdateReady(true);
+          }
+        })
+        .catch(() => {});
+    };
+    onOtaReady();
+    window.addEventListener("kit-ota-ready", onOtaReady);
+    return () => window.removeEventListener("kit-ota-ready", onOtaReady);
+  }, [nativeApp]);
+  useEffect(() => {
     if (needRefresh) setDismissed(false);
   }, [needRefresh]);
   async function update() {
@@ -142,8 +162,13 @@ function ServiceWorker() {
     } catch {
       setUpdating(false);
       setUpdateError(true);
+    } finally {
+      if (nativeApp && getPendingNativeUpdate()?.kind === "apk") {
+        setUpdating(false);
+      }
     }
   }
+  const hasUpdate = nativeApp ? nativeUpdateReady : needRefresh;
   return (
     <>
       {!online && (
@@ -151,7 +176,7 @@ function ServiceWorker() {
           You’re offline. Messaging and calling need an internet connection.
         </div>
       )}
-      {!nativeApp && needRefresh && !dismissed && (
+      {hasUpdate && !dismissed && (
         <div className="update-banner" role="status">
           <span className="update-banner-copy"><strong>{updateError ? "Update could not finish" : "Update available"}</strong><small>{updateError ? "Please try again." : "A newer version of Kit is ready."}</small></span>
           <button
@@ -186,7 +211,11 @@ function Runtime() {
   const locationPath = useRef(location.pathname);
   locationPath.current = location.pathname;
   useEffect(() => {
-    refresh().catch(() => {});
+    restoreNativeAuthIfNeeded()
+      .catch(() => false)
+      .finally(() => {
+        refresh().catch(() => {});
+      });
     request("get", "/public/settings")
       .then((value) => dispatch(updateSettings(value)))
       .catch(() => {});
@@ -197,17 +226,22 @@ function Runtime() {
       isNativeAndroidApp(),
     );
     window.__kitHandleBack = () => {
-      if (window.__kitMinimizeActiveCall?.()) return true;
+      if (window.__kitMinimizeActiveCall?.()) return "handled";
       const path = window.location.pathname || "";
       if (
         path.startsWith("/app/") &&
-        path !== "/app/chats" &&
-        window.history.length > 1
+        !["/app/chats", "/app/connections", "/app/calls"].includes(path)
       ) {
-        window.history.back();
-        return true;
+        if (path.startsWith("/app/chats/")) {
+          navigate("/app/chats", { replace: true });
+        } else if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          navigate("/app/chats", { replace: true });
+        }
+        return "handled";
       }
-      return false;
+      return "minimize";
     };
     const onResumeRefresh = () => {
       if (document.visibilityState === "visible") {

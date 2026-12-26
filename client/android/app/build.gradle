@@ -7,14 +7,17 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+def kitVersionCode = project.hasProperty('kitVersionCode') ? project.property('kitVersionCode').toString().toInteger() : 2
+def kitVersionName = project.hasProperty('kitVersionName') ? project.property('kitVersionName').toString() : "1.0.2"
+
 android {
     namespace = "com.keepintouch.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "com.keepintouch.app"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode kitVersionCode
+        versionName kitVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

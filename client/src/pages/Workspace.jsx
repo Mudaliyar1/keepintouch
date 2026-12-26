@@ -52,7 +52,12 @@ import { NotificationPromptModal } from "../components/NotificationPromptModal";
 import { PasswordField } from "./Auth";
 import { useData, action } from "../hooks/useData";
 import { useCalls } from "../components/callContext";
-import { appVersion, checkAppUpdate, applyAppUpdate } from "../services/appUpdates";
+import {
+  appVersion,
+  applyAppUpdate,
+  checkAppUpdate,
+  getApkBuildLabel,
+} from "../services/appUpdates";
 import { playCallTone, ringtones } from "../services/callAudio";
 import {
   disablePushSubscription,
@@ -1204,8 +1209,16 @@ export function UserSettings() {
   const sessions = useData("/users/sessions");
   const blocks = useData("/users/blocks");
   const [tab, setTab] = useState(null);
+  const [versionLabel, setVersionLabel] = useState(appVersion);
   const [updateStatus, setUpdateStatus] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  useEffect(() => {
+    getApkBuildLabel()
+      .then((label) => {
+        if (label) setVersionLabel(label);
+      })
+      .catch(() => {});
+  }, []);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [ringVolume, setRingVolume] = useState(
     user.notifications.ringtoneVolume ?? 65,
@@ -1520,7 +1533,7 @@ export function UserSettings() {
               {tab === "updates" && (
                 <>
                   <div className="setting-row">
-                    <div><strong>App version</strong><p>{appVersion}</p></div>
+                    <div><strong>App version</strong><p>{versionLabel}</p></div>
                   </div>
                   <div className="setting-row">
                     <div><strong>Check for updates</strong><p>Check for a newer version of Kit.</p></div>

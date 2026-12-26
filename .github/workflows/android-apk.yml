@@ -51,11 +51,21 @@ jobs:
         working-directory: client
         run: npx cap sync android
 
+      - name: Cache Android debug keystore for in-place updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
       - name: Build Android APK
         working-directory: client/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            mkdir -p ~/.android
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > ~/.android/debug.keystore
+          fi
+          ./gradlew assembleDebug -PkitVersionCode=${{ github.run_number }} -PkitVersionName=1.0.${{ github.run_number }} --no-daemon
 
       - name: Prepare KeepInTouch.apk
         run: cp client/android/app/build/outputs/apk/debug/app-debug.apk KeepInTouch.apk
@@ -77,7 +87,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-latest
-          name: Keep in Touch Android APK
+          name: Keep in Touch Android APK (1.0.${{ github.run_number }})
+          body: |
+            VersionCode: ${{ github.run_number }}
+            VersionName: 1.0.${{ github.run_number }}
           files: KeepInTouch.apk
           make_latest: true
         env:

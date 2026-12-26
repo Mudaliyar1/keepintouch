@@ -1,5 +1,11 @@
 import React, { useState } from "react";
-import { Link, useNavigate, useLocation, useParams } from "react-router-dom";
+import {
+  Link,
+  Navigate,
+  useNavigate,
+  useLocation,
+  useParams,
+} from "react-router-dom";
 import { motion } from "framer-motion";
 import {
   ArrowLeft,
@@ -78,8 +84,26 @@ export function AuthPage({ mode }) {
   const [cooldown, setCooldown] = useState(false);
   const dispatch = useDispatch();
   const navigate = useNavigate();
+  const currentUser = useSelector((state) => state.user);
   const invite = sessionStorage.getItem("kit-invite");
   const [title, description] = titles[mode];
+  if (
+    currentUser &&
+    (mode === "login" || mode === "register" || mode === "verify")
+  ) {
+    return (
+      <Navigate
+        to={
+          invite
+            ? `/invite/${invite}`
+            : currentUser.role === "admin"
+              ? "/admin"
+              : "/app/chats"
+        }
+        replace
+      />
+    );
+  }
 
   async function submit(event) {
     event.preventDefault();
@@ -110,6 +134,7 @@ export function AuthPage({ mode }) {
                 : mode === "verify"
                   ? "/app/profile"
                   : "/app/chats",
+            { replace: true },
           );
         } else if (mode === "forgot")
           navigate(`/reset?email=${encodeURIComponent(data.email)}`);

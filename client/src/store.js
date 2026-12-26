@@ -1,13 +1,22 @@
 import { configureStore, createSlice } from "@reduxjs/toolkit";
+import { Capacitor } from "@capacitor/core";
 import axios from "axios";
 import { io } from "socket.io-client";
 
 const PWA_USER_KEY = "kit-pwa-user";
 const PWA_REFRESH_KEY = "kit-pwa-refresh";
+const FALLBACK_NATIVE_ORIGIN = "https://keepintouch-bpsn.onrender.com";
 
 export function isNativeAndroidApp() {
   if (typeof window === "undefined") return false;
-  return Boolean(window.Capacitor?.isNativePlatform?.());
+  try {
+    return Boolean(
+      Capacitor?.isNativePlatform?.() ||
+        window.Capacitor?.isNativePlatform?.(),
+    );
+  } catch {
+    return Boolean(window.Capacitor?.isNativePlatform?.());
+  }
 }
 
 export function isPwaStandalone() {
@@ -58,6 +67,46 @@ function writeCachedPwaRefresh(refreshToken) {
   } catch {}
 }
 
+function syncNativeAuthStore(accessToken, refreshToken, userObj) {
+  if (!isNativeAndroidApp()) return;
+  try {
+    window.Capacitor?.Plugins?.CallBridge?.saveAuth?.({
+      ...(accessToken ? { accessToken } : {}),
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(userObj ? { userJson: JSON.stringify(userObj) } : {}),
+      serverOrigin: API_ORIGIN || FALLBACK_NATIVE_ORIGIN,
+    }).catch(() => {});
+  } catch {}
+}
+
+export async function restoreNativeAuthIfNeeded() {
+  if (!isNativeAndroidApp()) return false;
+  try {
+    const saved =
+      await window.Capacitor?.Plugins?.CallBridge?.loadAuth?.();
+    if (!saved?.refreshToken) return false;
+    let parsedUser = null;
+    if (saved.userJson) {
+      try {
+        parsedUser = JSON.parse(saved.userJson);
+      } catch {}
+    }
+    const localRt = readCachedPwaRefresh();
+    if (!localRt || localRt !== saved.refreshToken) {
+      writeCachedPwaRefresh(saved.refreshToken);
+    }
+    if (parsedUser && !readCachedPwaUser()) {
+      writeCachedPwaUser(parsedUser);
+    }
+    if (!store.getState().user && parsedUser) {
+      store.dispatch(offlineReady(parsedUser));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const initialCachedRefresh = readCachedPwaRefresh();
 const initialCachedUser = initialCachedRefresh ? readCachedPwaUser() : null;
 
@@ -82,9 +131,17 @@ const slice = createSlice({
         writeCachedPwaUser(state.user);
         if (action.payload?.refreshToken)
           writeCachedPwaRefresh(action.payload.refreshToken);
+        syncNativeAuthStore(
+          state.token,
+          action.payload?.refreshToken || readCachedPwaRefresh(),
+          state.user,
+        );
       } else {
         writeCachedPwaUser(null);
         writeCachedPwaRefresh(null);
+        if (isNativeAndroidApp()) {
+          window.Capacitor?.Plugins?.CallBridge?.clearAuth?.().catch(() => {});
+        }
       }
     },
     offlineReady(state, action) {
@@ -150,10 +207,14 @@ export const {
   removeLocalNotification,
 } = slice.actions;
 export const store = configureStore({ reducer: slice.reducer });
-export const API_ORIGIN = (import.meta.env.VITE_API_URL || "").replace(
-  /\/+$/,
-  "",
-);
+const envApiOrigin = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+const needsNativeOrigin =
+  isNativeAndroidApp() ||
+  (typeof window !== "undefined" &&
+    window.location?.hostname === "localhost" &&
+    window.location?.protocol === "https:");
+export const API_ORIGIN =
+  envApiOrigin || (needsNativeOrigin ? FALLBACK_NATIVE_ORIGIN : "");
 const SOCKET_ORIGIN = (
   import.meta.env.VITE_SOCKET_URL || API_ORIGIN
 ).replace(/\/+$/, "");
@@ -267,6 +328,9 @@ export function clearSession() {
   sessionStorage.removeItem("kit-invite");
   writeCachedPwaUser(null);
   writeCachedPwaRefresh(null);
+  if (isNativeAndroidApp()) {
+    window.Capacitor?.Plugins?.CallBridge?.clearAuth?.().catch(() => {});
+  }
   window.dispatchEvent(new Event("kit-clear-avatar-cache"));
   store.dispatch(session(null));
 }

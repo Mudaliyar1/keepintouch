@@ -1,0 +1,159 @@
+package com.keepintouch.app;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
+
+public final class KitAuthStore {
+
+    private static final String PREFS = "kit_native_prefs";
+    private static final String KEY_ACCESS = "access_token";
+    private static final String KEY_REFRESH = "refresh_token";
+    private static final String KEY_USER = "user_json";
+    private static final String KEY_ORIGIN = "server_origin";
+    private static final String KEY_NOTIFS_ENABLED = "bg_notifs_enabled";
+    private static final String KEY_OTA_VERSION = "ota_version";
+    private static final String KEY_BUNDLED_VER_CODE = "bundled_version_code";
+    public static final String DEFAULT_ORIGIN = "https://keepintouch-bpsn.onrender.com";
+
+    private KitAuthStore() {}
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static synchronized void saveAuth(
+        Context ctx,
+        String accessToken,
+        String refreshToken,
+        String userJson,
+        String serverOrigin
+    ) {
+        SharedPreferences.Editor ed = prefs(ctx).edit();
+        if (accessToken != null && !accessToken.isEmpty()) ed.putString(KEY_ACCESS, accessToken);
+        if (refreshToken != null && !refreshToken.isEmpty()) ed.putString(KEY_REFRESH, refreshToken);
+        if (userJson != null && !userJson.isEmpty()) ed.putString(KEY_USER, userJson);
+        if (serverOrigin != null && !serverOrigin.isEmpty()) {
+            ed.putString(KEY_ORIGIN, serverOrigin.replaceAll("/+$", ""));
+        }
+        ed.apply();
+    }
+
+    public static synchronized void clearAuth(Context ctx) {
+        prefs(ctx)
+            .edit()
+            .remove(KEY_ACCESS)
+            .remove(KEY_REFRESH)
+            .remove(KEY_USER)
+            .apply();
+    }
+
+    public static String getAccessToken(Context ctx) {
+        return prefs(ctx).getString(KEY_ACCESS, "");
+    }
+
+    public static String getRefreshToken(Context ctx) {
+        return prefs(ctx).getString(KEY_REFRESH, "");
+    }
+
+    public static String getUserJson(Context ctx) {
+        return prefs(ctx).getString(KEY_USER, "");
+    }
+
+    public static String getOrigin(Context ctx) {
+        String saved = prefs(ctx).getString(KEY_ORIGIN, "");
+        return (saved != null && saved.startsWith("https://")) ? saved : DEFAULT_ORIGIN;
+    }
+
+    public static boolean hasSession(Context ctx) {
+        String rt = getRefreshToken(ctx);
+        return rt != null && !rt.isEmpty();
+    }
+
+    public static boolean isNotificationsEnabled(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_NOTIFS_ENABLED, true);
+    }
+
+    public static void setNotificationsEnabled(Context ctx, boolean enabled) {
+        prefs(ctx).edit().putBoolean(KEY_NOTIFS_ENABLED, enabled).apply();
+    }
+
+    public static String getOtaVersion(Context ctx) {
+        return prefs(ctx).getString(KEY_OTA_VERSION, "");
+    }
+
+    public static void setOtaVersion(Context ctx, String version) {
+        prefs(ctx).edit().putString(KEY_OTA_VERSION, version != null ? version : "").apply();
+    }
+
+    public static long getBundledVersionCode(Context ctx) {
+        return prefs(ctx).getLong(KEY_BUNDLED_VER_CODE, 0L);
+    }
+
+    public static void setBundledVersionCode(Context ctx, long versionCode) {
+        prefs(ctx).edit().putLong(KEY_BUNDLED_VER_CODE, versionCode).apply();
+    }
+
+    /**
+     * Refreshes access token synchronously on a background thread.
+     * Returns 200 on success, 401/403 if session revoked, or -1 on network failure.
+     */
+    public static synchronized int refreshTokenBlocking(Context ctx) {
+        String refreshToken = getRefreshToken(ctx);
+        if (refreshToken == null || refreshToken.isEmpty()) return 401;
+        String origin = getOrigin(ctx);
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(origin + "/api/auth/refresh");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(45000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            JSONObject body = new JSONObject();
+            body.put("pwa", true);
+            body.put("apk", true);
+            body.put("refreshToken", refreshToken);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (
+                    BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                    )
+                ) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject json = new JSONObject(sb.toString());
+                String nextAccess = json.optString("accessToken", "");
+                String nextRefresh = json.optString("refreshToken", refreshToken);
+                JSONObject nextUser = json.optJSONObject("user");
+                saveAuth(
+                    ctx,
+                    nextAccess,
+                    nextRefresh,
+                    nextUser != null ? nextUser.toString() : null,
+                    origin
+                );
+                return 200;
+            }
+            return code;
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+}

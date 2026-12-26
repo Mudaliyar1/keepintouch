@@ -10,6 +10,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.Rational;
 import android.view.View;
+import android.webkit.CookieManager;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
@@ -20,6 +21,7 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONObject;
@@ -27,6 +29,14 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
 
     public static final String EXTRA_KIT_LINK = "kit_link";
+    public static final String EXTRA_CALL_ACTION = "kit_call_action";
+    public static final String EXTRA_CALL_ID = "kit_call_id";
+
+    private static volatile boolean appForeground = false;
+
+    public static boolean isAppForeground() {
+        return appForeground;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -34,8 +44,18 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallBridgePlugin.class);
         super.onCreate(savedInstanceState);
 
+        File activeOta = OtaManager.getActiveDirIfValid(this);
+        if (activeOta != null && getBridge() != null) {
+            getBridge().setServerBasePath(activeOta.getAbsolutePath());
+        }
+
         configureSystemBarsAndInsets();
+        configureWebViewCookies();
         ensureStartupPermissions();
+
+        if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
+            KitBackgroundService.ensureRunning(this);
+        }
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -46,27 +66,72 @@ public class MainActivity extends BridgeActivity {
                     return;
                 }
                 webView.evaluateJavascript(
-                    "(function(){if(typeof window.__kitHandleBack==='function'){return window.__kitHandleBack()?'handled':'default';}return 'default';})()",
+                    "(function(){if(typeof window.__kitHandleBack==='function'){return window.__kitHandleBack()||'minimize';}return 'minimize';})()",
                     value -> {
                         if ("\"handled\"".equals(value)) return;
-                        if (webView.canGoBack()) {
-                            webView.goBack();
-                        } else {
-                            moveTaskToBack(true);
-                        }
+                        moveTaskToBack(true);
                     }
                 );
             }
         });
 
-        dispatchIntentLink(getIntent());
+        dispatchIntentExtras(getIntent());
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        appForeground = true;
+        KitBackgroundService.dismissIncomingCall(this);
+        CookieManager.getInstance().flush();
+        if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
+            KitBackgroundService.ensureRunning(this);
+        }
+        checkOtaInBackground();
+    }
+
+    @Override
+    public void onPause() {
+        appForeground = false;
+        CookieManager.getInstance().flush();
+        super.onPause();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        dispatchIntentLink(intent);
+        dispatchIntentExtras(intent);
+    }
+
+    private void configureWebViewCookies() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                cm.setAcceptThirdPartyCookies(webView, true);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void checkOtaInBackground() {
+        new Thread(() -> {
+            JSONObject res = OtaManager.syncWebBundleBlocking(this);
+            if (res.optBoolean("updated", false)) {
+                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                if (webView != null) {
+                    webView.post(() ->
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('kit-ota-ready',{detail:" +
+                            JSONObject.quote(res.optString("version", "")) +
+                            "}));",
+                            null
+                        )
+                    );
+                }
+            }
+        }, "KitOtaBg").start();
     }
 
     private void configureSystemBarsAndInsets() {
@@ -103,21 +168,43 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void dispatchIntentLink(Intent intent) {
+    private void dispatchIntentExtras(Intent intent) {
         if (intent == null) return;
         String link = intent.getStringExtra(EXTRA_KIT_LINK);
-        if (link == null || link.isEmpty()) return;
-        intent.removeExtra(EXTRA_KIT_LINK);
+        String callAction = intent.getStringExtra(EXTRA_CALL_ACTION);
+        String callId = intent.getStringExtra(EXTRA_CALL_ID);
+        if (link != null) intent.removeExtra(EXTRA_KIT_LINK);
+        if (callAction != null) intent.removeExtra(EXTRA_CALL_ACTION);
+        if (callId != null) intent.removeExtra(EXTRA_CALL_ID);
+
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-        if (webView != null) {
+        if (webView == null) return;
+
+        if (link != null && !link.isEmpty()) {
             String jsonLink = JSONObject.quote(link);
             webView.postDelayed(() ->
                 webView.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('kit-navigate',{detail:" + jsonLink + "}));",
                     null
                 ),
-                250
+                350
             );
+        }
+        if (callAction != null && !callAction.isEmpty() && callId != null && !callId.isEmpty()) {
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("action", callAction);
+                payload.put("callId", callId);
+                String json = payload.toString();
+                webView.postDelayed(() ->
+                    webView.evaluateJavascript(
+                        "window.__kitPendingCallAction=" + json +
+                        ";window.dispatchEvent(new CustomEvent('kit-call-action',{detail:" + json + "}));",
+                        null
+                    ),
+                    400
+                );
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -155,6 +242,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
+            KitBackgroundService.ensureRunning(this);
+        }
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
         if (webView != null) {
             webView.post(() ->

@@ -9,12 +9,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 import android.util.Rational;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -23,7 +25,14 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONObject;
 
 @CapacitorPlugin(
     name = "CallBridge",
@@ -44,6 +53,7 @@ public class CallBridgePlugin extends Plugin {
         String peerName = call.getString("peerName", "Your contact");
         String callType = call.getString("callType", "voice");
         String status = call.getString("status", "answered");
+        KitBackgroundService.dismissIncomingCall(getContext());
         CallService.startCallService(getContext(), peerName, callType, status);
         call.resolve(new JSObject().put("active", true));
     }
@@ -53,6 +63,12 @@ public class CallBridgePlugin extends Plugin {
         CallService.stopCallService(getContext());
         setAudioSpeaker(false, AudioManager.MODE_NORMAL);
         call.resolve(new JSObject().put("active", false));
+    }
+
+    @PluginMethod
+    public void dismissIncomingCall(PluginCall call) {
+        KitBackgroundService.dismissIncomingCall(getContext());
+        call.resolve(new JSObject().put("dismissed", true));
     }
 
     @PluginMethod
@@ -82,13 +98,156 @@ public class CallBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void saveAuth(PluginCall call) {
+        String accessToken = call.getString("accessToken", "");
+        String refreshToken = call.getString("refreshToken", "");
+        String userJson = call.getString("userJson", "");
+        String serverOrigin = call.getString("serverOrigin", "");
+        KitAuthStore.saveAuth(getContext(), accessToken, refreshToken, userJson, serverOrigin);
+        if (KitAuthStore.hasSession(getContext()) && KitAuthStore.isNotificationsEnabled(getContext())) {
+            KitBackgroundService.ensureRunning(getContext());
+        }
+        call.resolve(new JSObject().put("saved", true));
+    }
+
+    @PluginMethod
+    public void loadAuth(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("accessToken", KitAuthStore.getAccessToken(getContext()));
+        ret.put("refreshToken", KitAuthStore.getRefreshToken(getContext()));
+        ret.put("userJson", KitAuthStore.getUserJson(getContext()));
+        ret.put("serverOrigin", KitAuthStore.getOrigin(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearAuth(PluginCall call) {
+        KitAuthStore.clearAuth(getContext());
+        KitBackgroundService.stop(getContext());
+        call.resolve(new JSObject().put("cleared", true));
+    }
+
+    @PluginMethod
+    public void setNotificationsEnabled(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        KitAuthStore.setNotificationsEnabled(getContext(), enabled);
+        if (enabled && KitAuthStore.hasSession(getContext())) {
+            KitBackgroundService.ensureRunning(getContext());
+        } else {
+            KitBackgroundService.stop(getContext());
+        }
+        call.resolve(new JSObject().put("enabled", enabled));
+    }
+
+    @PluginMethod
+    public void getAppInfo(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("versionCode", OtaManager.getInstalledVersionCode(getContext()));
+        ret.put("versionName", OtaManager.getInstalledVersionName(getContext()));
+        ret.put("otaVersion", KitAuthStore.getOtaVersion(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void checkWebUpdate(PluginCall call) {
+        new Thread(() -> {
+            JSONObject res = OtaManager.syncWebBundleBlocking(getContext());
+            JSObject ret = new JSObject();
+            ret.put("updated", res.optBoolean("updated", false));
+            ret.put("version", res.optString("version", ""));
+            call.resolve(ret);
+        }, "KitOtaSync").start();
+    }
+
+    @PluginMethod
+    public void applyWebUpdate(PluginCall call) {
+        File active = OtaManager.getActiveDirIfValid(getContext());
+        if (active == null || getBridge() == null) {
+            call.resolve(new JSObject().put("applied", false));
+            return;
+        }
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(() -> {
+                getBridge().setServerBasePath(active.getAbsolutePath());
+                call.resolve(new JSObject().put("applied", true));
+            });
+            return;
+        }
+        call.resolve(new JSObject().put("applied", false));
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        String targetUrl = (rawUrl != null && rawUrl.startsWith("https://"))
+            ? rawUrl
+            : (KitAuthStore.getOrigin(getContext()) + "/api/public/apk");
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                File dir = new File(getContext().getCacheDir(), "updates");
+                if (!dir.exists()) dir.mkdirs();
+                File apkFile = new File(dir, "KeepInTouch.apk");
+                if (apkFile.exists()) apkFile.delete();
+
+                URL url = new URL(targetUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(60000);
+                if (conn.getResponseCode() != 200) {
+                    call.reject("Could not download APK update (HTTP " + conn.getResponseCode() + ")");
+                    return;
+                }
+                byte[] buf = new byte[16384];
+                try (
+                    InputStream in = new BufferedInputStream(conn.getInputStream());
+                    FileOutputStream out = new FileOutputStream(apkFile)
+                ) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                }
+                if (!apkFile.isFile() || apkFile.length() < 100_000) {
+                    call.reject("Downloaded APK file was incomplete");
+                    return;
+                }
+
+                Uri apkUri = FileProvider.getUriForFile(
+                    getContext(),
+                    getContext().getPackageName() + ".fileprovider",
+                    apkFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                    Intent.FLAG_ACTIVITY_NEW_TASK |
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                );
+                if (getActivity() != null) {
+                    getActivity().runOnUiThread(() -> getActivity().startActivity(installIntent));
+                } else {
+                    getContext().startActivity(installIntent);
+                }
+                call.resolve(new JSObject().put("started", true));
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "Update failed");
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "KitApkUpdate").start();
+    }
+
+    @PluginMethod
     public void getNotificationStatus(PluginCall call) {
         call.resolve(buildNotificationStatus());
     }
 
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
+        KitAuthStore.setNotificationsEnabled(getContext(), true);
         if (isNotificationsGranted()) {
+            KitBackgroundService.ensureRunning(getContext());
             call.resolve(buildNotificationStatus());
             return;
         }
@@ -107,7 +266,10 @@ public class CallBridgePlugin extends Plugin {
     @PermissionCallback
     private void notificationsCallback(PluginCall call) {
         JSObject status = buildNotificationStatus();
-        if (!status.optBoolean("granted", false)) {
+        if (status.optBoolean("granted", false)) {
+            KitAuthStore.setNotificationsEnabled(getContext(), true);
+            KitBackgroundService.ensureRunning(getContext());
+        } else {
             PermissionState state = getPermissionState("notifications");
             status.put("blocked", state == PermissionState.DENIED);
         }
@@ -129,7 +291,7 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void showNotification(PluginCall call) {
-        if (!isNotificationsGranted()) {
+        if (!isNotificationsGranted() || !KitAuthStore.isNotificationsEnabled(getContext())) {
             call.resolve(new JSObject().put("shown", false));
             return;
         }
@@ -158,6 +320,7 @@ public class CallBridgePlugin extends Plugin {
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .setContentIntent(pendingIntent);
             NotificationManagerCompat.from(getContext()).notify(id, builder.build());
@@ -183,6 +346,7 @@ public class CallBridgePlugin extends Plugin {
             .put("supported", true)
             .put("granted", granted)
             .put("systemEnabled", systemEnabled)
+            .put("enabled", granted && KitAuthStore.isNotificationsEnabled(getContext()))
             .put("blocked", !granted && (!systemEnabled || state == PermissionState.DENIED))
             .put("state", state != null ? state.toString() : (granted ? "granted" : "prompt"));
     }

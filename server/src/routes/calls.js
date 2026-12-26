@@ -303,6 +303,22 @@ async function removeUserFromCall(callId, userId, reason = "completed") {
   }
 }
 
+export async function findActiveIncomingCallForUser(userId) {
+  const row = await Call.findOne({
+    status: "ringing",
+    ringing: userId,
+    caller: { $ne: userId },
+    createdAt: { $gt: new Date(Date.now() - RING_MS) },
+  }).sort({ _id: -1 });
+  if (!row) return null;
+  const caller = await User.findById(row.caller).select("name avatar");
+  return decorateCall(row, {
+    ...(caller
+      ? { peer: { _id: caller.id, name: caller.name, avatar: caller.avatar } }
+      : {}),
+  });
+}
+
 async function findUserActiveCall(userId) {
   const localId = active.get(userId);
   if (localId && localId !== "pending") {

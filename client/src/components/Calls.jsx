@@ -293,6 +293,9 @@ export function CallsProvider({ children }) {
   const [remotePeers, setRemotePeers] = useState([]);
   const [remoteTrackTick, setRemoteTrackTick] = useState(0);
   const pipAudioRef = useRef(null);
+  const pendingNotifActionRef = useRef(null);
+  const acceptRef = useRef(null);
+  const endRef = useRef(null);
 
   useEffect(() => {
     const bridge = window.Capacitor?.Plugins?.CallBridge;
@@ -1790,6 +1793,7 @@ export function CallsProvider({ children }) {
   async function accept() {
     const row = current.current;
     if (!row || row.status !== "ringing" || busy.current) return;
+    window.Capacitor?.Plugins?.CallBridge?.dismissIncomingCall?.().catch(() => {});
     unlockCallAudio().then(setAudioReady).catch(() => {});
     busy.current = true;
     setWorking(true);
@@ -2415,6 +2419,88 @@ export function CallsProvider({ children }) {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [addOpen]);
+  acceptRef.current = accept;
+  endRef.current = end;
+
+  useEffect(() => {
+    const queueAction = (action, callId) => {
+      if (!action || !callId) return;
+      const cid = String(callId);
+      const act = String(action).toLowerCase();
+      if (
+        current.current?._id === cid &&
+        current.current?.status === "ringing" &&
+        current.current?.direction === "incoming"
+      ) {
+        if (act === "answer" || act === "accept") {
+          acceptRef.current?.();
+        } else if (act === "decline" || act === "reject") {
+          endRef.current?.(true);
+        }
+        return;
+      }
+      pendingNotifActionRef.current = { action: act, callId: cid, at: Date.now() };
+    };
+
+    if (window.__kitPendingCallAction) {
+      const pending = window.__kitPendingCallAction;
+      delete window.__kitPendingCallAction;
+      queueAction(pending.action, pending.callId);
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const urlAction = params.get("callAction");
+    const urlCallId = params.get("callId");
+    if (urlAction && urlCallId) {
+      queueAction(urlAction, urlCallId);
+      params.delete("callAction");
+      params.delete("callId");
+      const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`;
+      window.history.replaceState(null, "", clean);
+    }
+
+    const onCallAction = (event) => {
+      const detail = event?.detail;
+      if (detail?.action && detail?.callId) {
+        delete window.__kitPendingCallAction;
+        queueAction(detail.action, detail.callId);
+      }
+    };
+    const onSwMessage = (event) => {
+      if (event?.data?.type === "CALL_NOTIFICATION_ACTION") {
+        queueAction(event.data.action, event.data.callId);
+      }
+    };
+    window.addEventListener("kit-call-action", onCallAction);
+    navigator.serviceWorker?.addEventListener?.("message", onSwMessage);
+    return () => {
+      window.removeEventListener("kit-call-action", onCallAction);
+      navigator.serviceWorker?.removeEventListener?.("message", onSwMessage);
+    };
+  }, []);
+
+  useEffect(() => {
+    const pending = pendingNotifActionRef.current;
+    if (!pending) return;
+    if (Date.now() - pending.at > 45_000) {
+      pendingNotifActionRef.current = null;
+      return;
+    }
+    if (
+      call?._id === pending.callId &&
+      call?.status === "ringing" &&
+      call?.direction === "incoming"
+    ) {
+      const act = pending.action;
+      pendingNotifActionRef.current = null;
+      if (act === "answer" || act === "accept") {
+        acceptRef.current?.();
+      } else if (act === "decline" || act === "reject") {
+        endRef.current?.(true);
+      }
+    }
+  }, [call?._id, call?.status, call?.direction]);
+
   useEffect(() => {
     const audioEl = pipAudioRef.current;
     if (!audioEl) return;

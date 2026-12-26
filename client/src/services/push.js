@@ -47,7 +47,8 @@ export async function refreshNativeNotificationStatus() {
       return {
         ...status,
         enabled:
-          status.granted && localStorage.getItem(DISABLED_KEY) !== "1",
+          Boolean(status.enabled ?? status.granted) &&
+          localStorage.getItem(DISABLED_KEY) !== "1",
       };
     }
   } catch {}
@@ -110,6 +111,11 @@ export async function showLocalNotification(title, options = {}) {
 
 export async function disablePushSubscription() {
   localStorage.setItem(DISABLED_KEY, "1");
+  if (isNativeAndroidApp()) {
+    await window.Capacitor?.Plugins?.CallBridge?.setNotificationsEnabled?.({
+      enabled: false,
+    }).catch(() => {});
+  }
   let endpoint;
   if (
     !isNativeAndroidApp() &&
@@ -160,6 +166,7 @@ export async function syncPushSubscription(askPermission = false) {
       throw new Error("Notification permission was not granted");
     }
     localStorage.removeItem(DISABLED_KEY);
+    await bridge?.setNotificationsEnabled?.({ enabled: true }).catch(() => {});
     return { mode: "native", subscription: null };
   }
   if (!notificationSupported())

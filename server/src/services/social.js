@@ -21,8 +21,68 @@ let io;
 let changeStream;
 let pollTimer;
 let lastPolledId = null;
+const sseStreams = new Map();
+const SSE_EVENTS = new Set([
+  "notification",
+  "call:incoming",
+  "call:end",
+  "call:other-device",
+  "call:accepted",
+  "session:revoked",
+]);
+
+export function registerUserStream(userId, sessionId, res) {
+  const entry = {
+    userId: String(userId),
+    sessionId: String(sessionId || ""),
+    res,
+  };
+  let set = sseStreams.get(entry.userId);
+  if (!set) {
+    set = new Set();
+    sseStreams.set(entry.userId, set);
+  }
+  set.add(entry);
+  return () => {
+    const current = sseStreams.get(entry.userId);
+    if (!current) return;
+    current.delete(entry);
+    if (!current.size) sseStreams.delete(entry.userId);
+  };
+}
+
+function pushSse(kind, target, exceptSession, event, data) {
+  if (!SSE_EVENTS.has(event)) return;
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data ?? null)}\n\n`;
+  if (kind === "session") {
+    for (const set of sseStreams.values()) {
+      for (const entry of set) {
+        if (entry.sessionId === String(target)) {
+          try {
+            entry.res.write(payload);
+          } catch {}
+        }
+      }
+    }
+    return;
+  }
+  const set = sseStreams.get(String(target));
+  if (!set?.size) return;
+  for (const entry of set) {
+    if (
+      kind === "otherSessions" &&
+      exceptSession &&
+      entry.sessionId === String(exceptSession)
+    )
+      continue;
+    try {
+      entry.res.write(payload);
+    } catch {}
+  }
+}
 
 function deliverLocal(kind, target, exceptSession, event, data) {
+  pushSse(kind, target, exceptSession, event, data);
   if (!io) return;
   if (kind === "user") io.to(`user:${target}`).emit(event, data);
   else if (kind === "session") io.to(`session:${target}`).emit(event, data);

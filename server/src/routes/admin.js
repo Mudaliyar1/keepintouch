@@ -1,4 +1,8 @@
 import express from "express";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import multer from "multer";
 import { v2 as cloudinary } from "cloudinary";
 import { fileTypeFromBuffer } from "file-type";
@@ -161,26 +165,139 @@ publicRouter.get("/policy/:slug", async (req, res) =>
 );
 const DEFAULT_APK_URL =
   "https://github.com/Mudaliyar1/keepintouch/releases/latest/download/KeepInTouch.apk";
-publicRouter.get("/apk", async (req, res) => {
+const GITHUB_LATEST_RELEASE_URL =
+  "https://api.github.com/repos/Mudaliyar1/keepintouch/releases/latest";
+let apkMetaCache = { at: 0, data: null };
+
+async function getApkReleaseMeta() {
+  if (Date.now() - apkMetaCache.at < 60_000 && apkMetaCache.data) {
+    return apkMetaCache.data;
+  }
   const configured = (await Setting.findOne({ key: "apkUrl" }))?.value;
   const sourceUrl =
     typeof configured === "string" && configured.startsWith("https://")
       ? configured
       : DEFAULT_APK_URL;
-  const upstream = await fetch(sourceUrl, {
-    method: "HEAD",
-    redirect: "follow",
-  }).catch(() => null);
-  const ready = Boolean(upstream && upstream.ok);
-  if (req.query.check === "1") {
-    return res.json({ ready });
+  let versionCode = 0;
+  let versionName = "";
+  let updatedAt = null;
+  let size = 0;
+  let releaseReady = false;
+  let resolvedUrl = sourceUrl;
+
+  if (sourceUrl === DEFAULT_APK_URL) {
+    const relRes = await fetch(GITHUB_LATEST_RELEASE_URL, {
+      headers: { Accept: "application/vnd.github+json" },
+    }).catch(() => null);
+    if (relRes?.ok) {
+      const rel = await relRes.json().catch(() => null);
+      const asset = rel?.assets?.find(
+        (a) => a?.name?.toLowerCase() === "keepintouch.apk",
+      );
+      if (asset?.browser_download_url) {
+        releaseReady = true;
+        resolvedUrl = asset.browser_download_url;
+        updatedAt = asset.updated_at || rel.published_at || null;
+        size = Number(asset.size || 0);
+        const bodyMatch = String(rel?.body || "").match(
+          /VersionCode:\s*(\d+)/i,
+        );
+        const verMatch = String(rel?.body || "").match(
+          /VersionName:\s*([0-9A-Za-z._-]+)/i,
+        );
+        if (bodyMatch) versionCode = Number(bodyMatch[1]);
+        if (verMatch) versionName = verMatch[1];
+      }
+    }
   }
-  if (!ready) {
+  if (!releaseReady) {
+    const upstream = await fetch(sourceUrl, {
+      method: "HEAD",
+      redirect: "follow",
+    }).catch(() => null);
+    releaseReady = Boolean(upstream && upstream.ok);
+    if (upstream?.url) resolvedUrl = upstream.url;
+  }
+  const data = {
+    ready: releaseReady,
+    versionCode,
+    versionName,
+    updatedAt,
+    size,
+    downloadUrl: resolvedUrl,
+  };
+  apkMetaCache = { at: Date.now(), data };
+  return data;
+}
+
+publicRouter.get("/apk", async (req, res) => {
+  const meta = await getApkReleaseMeta();
+  if (req.query.check === "1" || req.query.meta === "1") {
+    return res.json(meta);
+  }
+  if (!meta.ready) {
     return res.status(404).json({
       error: "Android APK release is not published yet. Try again shortly.",
     });
   }
-  res.redirect(302, upstream.url || sourceUrl);
+  res.redirect(302, meta.downloadUrl);
+});
+
+const CLIENT_DIST_DIR = fileURLToPath(
+  new URL("../../../client/dist", import.meta.url),
+);
+let clientManifestCache = { at: 0, version: "", files: [] };
+
+function collectDistFiles(baseDir, currentDir = baseDir, acc = []) {
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    const full = path.join(currentDir, entry.name);
+    const rel = path.relative(baseDir, full).replace(/\\/g, "/");
+    if (entry.isDirectory()) {
+      collectDistFiles(baseDir, full, acc);
+    } else if (
+      entry.isFile() &&
+      !rel.endsWith(".map") &&
+      !/^(sw\.js|sw\.mjs|workbox-.*\.js)$/.test(rel)
+    ) {
+      const stat = fs.statSync(full);
+      acc.push({ path: rel, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) });
+    }
+  }
+  return acc;
+}
+
+publicRouter.get("/client-manifest", (_req, res) => {
+  if (
+    env.NODE_ENV === "test" ||
+    !fs.existsSync(path.join(CLIENT_DIST_DIR, "index.html"))
+  ) {
+    return res.json({ available: false, version: "", files: [] });
+  }
+  if (Date.now() - clientManifestCache.at < 15_000 && clientManifestCache.version) {
+    return res.json({
+      available: true,
+      version: clientManifestCache.version,
+      files: clientManifestCache.files,
+    });
+  }
+  try {
+    const entries = collectDistFiles(CLIENT_DIST_DIR).sort((a, b) =>
+      a.path.localeCompare(b.path),
+    );
+    const hashInput = entries
+      .map((f) => `${f.path}:${f.size}:${f.mtimeMs}`)
+      .join("\n");
+    const version = crypto
+      .createHash("sha256")
+      .update(hashInput)
+      .digest("hex")
+      .slice(0, 16);
+    const files = entries.map(({ path: p, size }) => ({ path: p, size }));
+    clientManifestCache = { at: Date.now(), version, files };
+    return res.json({ available: true, version, files });
+  } catch {
+    return res.json({ available: false, version: "", files: [] });
+  }
 });
 publicRouter.post("/contact", async (req, res) => {
   const data = z
