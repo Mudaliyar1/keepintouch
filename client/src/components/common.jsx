@@ -367,6 +367,7 @@ window.addEventListener("appinstalled", () => {
 export function InstallButton({ instructions = false, compact = false, className = "" }) {
   const [available, setAvailable] = useState(Boolean(installEvent));
   const [showInstall, setShowInstall] = useState(false);
+  const [downloadingApk, setDownloadingApk] = useState(false);
   const [installed, setInstalled] = useState(standalone() || installedThisSession);
   useEffect(() => {
     const mode = window.matchMedia("(display-mode: standalone)");
@@ -375,6 +376,29 @@ export function InstallButton({ instructions = false, compact = false, className
     mode.addEventListener("change", update);
     return () => { window.removeEventListener("kit-install", update); mode.removeEventListener("change", update); };
   }, []);
+
+  async function downloadApk() {
+    if (downloadingApk) return;
+    setDownloadingApk(true);
+    try {
+      const response = await fetch(`${ANDROID_APK_URL}?check=1`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ready) {
+        showError(
+          new Error(
+            "Android APK is still building in the cloud. Use Chrome menu -> Install app for now, or try again in a few minutes.",
+          ),
+        );
+        return;
+      }
+      window.location.assign(ANDROID_APK_URL);
+    } catch {
+      showError(new Error("Could not check APK download. Try again shortly."));
+    } finally {
+      setDownloadingApk(false);
+    }
+  }
+
   const classes = compact ? `install-compact ${className}` : `btn btn-outline install-app-button ${className}`;
   if (isNativeApp()) return null;
   if (installed) {
@@ -382,13 +406,15 @@ export function InstallButton({ instructions = false, compact = false, className
       <div className="install-instructions-actions">
         <p className="success-text">Keep in Touch is installed.</p>
         {isAndroidBrowser() && (
-          <a
+          <button
+            type="button"
             className="cream-pill-btn"
-            href={ANDROID_APK_URL}
-            download="KeepInTouch.apk"
+            disabled={downloadingApk}
+            onClick={downloadApk}
           >
-            <Download size={17} /> Download Android App (.apk)
-          </a>
+            <Download size={17} />{" "}
+            {downloadingApk ? "Checking APK…" : "Download Android App (.apk)"}
+          </button>
         )}
       </div>
     ) : null;
@@ -418,13 +444,15 @@ export function InstallButton({ instructions = false, compact = false, className
         finally { setShowInstall(false); }
           }}><Download size={17} /> Install app</button>
           {isAndroidBrowser() && (
-            <a
+            <button
+              type="button"
               className="btn btn-outline"
-              href={ANDROID_APK_URL}
-              download="KeepInTouch.apk"
+              disabled={downloadingApk}
+              onClick={downloadApk}
             >
-              <Download size={17} /> Download Android App (.apk)
-            </a>
+              <Download size={17} />{" "}
+              {downloadingApk ? "Checking APK…" : "Download Android App (.apk)"}
+            </button>
           )}
         </div>
       </Modal>
@@ -435,24 +463,16 @@ export function InstallButton({ instructions = false, compact = false, className
       <p className="muted">
         Use the installation instructions for your device below.
       </p>
-      <a
+      <button
+        type="button"
         className="cream-pill-btn"
-        href={ANDROID_APK_URL}
-        download="KeepInTouch.apk"
+        disabled={downloadingApk}
+        onClick={downloadApk}
       >
-        <Download size={17} /> Download Android App (.apk)
-      </a>
+        <Download size={17} />{" "}
+        {downloadingApk ? "Checking APK…" : "Download Android App (.apk)"}
+      </button>
     </div>
-  ) : isAndroidBrowser() ? (
-    <a
-      className={classes}
-      href={ANDROID_APK_URL}
-      download="KeepInTouch.apk"
-      aria-label="Download Android APK"
-      title="Download Android App"
-    >
-      <Download size={17} /> <span>Download app</span>
-    </a>
   ) : (
     <Link className={classes} to="/install" aria-label="Install Keep in Touch" title="Install app">
       <Download size={17} /> <span>Install app</span>
