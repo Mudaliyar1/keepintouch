@@ -14,7 +14,7 @@ import {
   Download,
   LoaderCircle,
 } from "lucide-react";
-import { api, profile, theme, showError, toast } from "../store";
+import { API_ORIGIN, api, profile, theme, showError, toast } from "../store";
 import {
   getCachedAvatarSync,
   invalidateAvatar,
@@ -342,8 +342,7 @@ export function Modal({ title, children, close, className = "" }) {
   );
 }
 export const ANDROID_APK_URL =
-  import.meta.env.VITE_ANDROID_APK_URL ||
-  "https://github.com/Mudaliyar1/keepintouch/releases/latest/download/KeepInTouch.apk";
+  import.meta.env.VITE_ANDROID_APK_URL || `${API_ORIGIN}/api/public/apk`;
 
 let installEvent;
 let installedThisSession = false;

@@ -147,7 +147,10 @@ export const {
   removeLocalNotification,
 } = slice.actions;
 export const store = configureStore({ reducer: slice.reducer });
-const API_ORIGIN = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+export const API_ORIGIN = (import.meta.env.VITE_API_URL || "").replace(
+  /\/+$/,
+  "",
+);
 const SOCKET_ORIGIN = (
   import.meta.env.VITE_SOCKET_URL || API_ORIGIN
 ).replace(/\/+$/, "");

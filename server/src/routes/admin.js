@@ -1,4 +1,5 @@
 import express from "express";
+import { Readable } from "node:stream";
 import multer from "multer";
 import { v2 as cloudinary } from "cloudinary";
 import { fileTypeFromBuffer } from "file-type";
@@ -159,6 +160,34 @@ publicRouter.get("/policy/:slug", async (req, res) =>
     }).sort({ version: -1 }),
   ),
 );
+const DEFAULT_APK_URL =
+  "https://github.com/Mudaliyar1/keepintouch/releases/latest/download/KeepInTouch.apk";
+publicRouter.get("/apk", async (_req, res) => {
+  const configured = (await Setting.findOne({ key: "apkUrl" }))?.value;
+  const sourceUrl =
+    typeof configured === "string" && configured.startsWith("https://")
+      ? configured
+      : DEFAULT_APK_URL;
+  const upstream = await fetch(sourceUrl, { redirect: "follow" }).catch(
+    () => null,
+  );
+  if (!upstream || !upstream.ok || !upstream.body) {
+    return res
+      .status(503)
+      .type("text/html")
+      .send(
+        "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><title>Keep in Touch APK</title><body style='font-family:sans-serif;background:#110b09;color:#fff3d1;padding:32px;text-align:center'><h2>Android app download is preparing</h2><p>The Android APK build is not published yet. Please try again in a few minutes or install from your browser menu.</p><p><a href='/install' style='color:#c6b0f8'>Back to Install</a></p></body>",
+      );
+  }
+  res.setHeader("Content-Type", "application/vnd.android.package-archive");
+  res.setHeader(
+    "Content-Disposition",
+    'attachment; filename="KeepInTouch.apk"',
+  );
+  const len = upstream.headers.get("content-length");
+  if (len) res.setHeader("Content-Length", len);
+  Readable.fromWeb(upstream.body).pipe(res);
+});
 publicRouter.post("/contact", async (req, res) => {
   const data = z
     .object({

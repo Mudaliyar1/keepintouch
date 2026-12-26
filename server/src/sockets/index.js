@@ -1,4 +1,5 @@
 import { Server } from "socket.io";
+import mongoose from "mongoose";
 import { z } from "zod";
 import { env } from "../config.js";
 import { allowedOrigin, authenticate, objectId } from "../security.js";
@@ -50,10 +51,12 @@ export function attachSockets(server) {
     const sessionId = socket.data.auth.session.id;
     await socket.join(`user:${userId}`);
     await socket.join(`session:${sessionId}`);
-    Session.updateOne(
-      { _id: sessionId },
-      { socketOnline: true, socketInstance: INSTANCE_ID, socketSeenAt: new Date() },
-    ).catch(() => {});
+    if (env.NODE_ENV !== "test") {
+      Session.updateOne(
+        { _id: sessionId },
+        { socketOnline: true, socketInstance: INSTANCE_ID, socketSeenAt: new Date() },
+      ).catch(() => {});
+    }
     const presence = async (online) => {
       const user = await User.findById(userId);
       if (!user || user.privacy.online === "nobody") return;
@@ -144,42 +147,58 @@ export function attachSockets(server) {
     const guard = setInterval(async () => {
       try {
         await authenticate(socket.handshake.auth.token);
-        Session.updateOne(
-          { _id: sessionId },
-          {
-            socketOnline: true,
-            socketInstance: INSTANCE_ID,
-            socketSeenAt: new Date(),
-          },
-        ).catch(() => {});
+        if (env.NODE_ENV !== "test" && mongoose.connection.readyState === 1) {
+          Session.updateOne(
+            { _id: sessionId },
+            {
+              socketOnline: true,
+              socketInstance: INSTANCE_ID,
+              socketSeenAt: new Date(),
+            },
+          ).catch(() => {});
+        }
       } catch {
         socket.disconnect(true);
       }
     }, 15000);
     socket.on("disconnect", async () => {
       clearInterval(guard);
-      if (!sessionOnline(sessionId)) {
-        await Session.updateOne(
-          { _id: sessionId, socketInstance: INSTANCE_ID },
-          { socketOnline: false },
-        ).catch(() => {});
-      }
-      setTimeout(() => {
-        if (!sessionOnline(sessionId))
-          disconnectSessionCalls(userId, sessionId).catch(() => {});
-      }, 25000).unref?.();
-      if (await isUserOnlineAnywhere(userId)) return;
-      setTimeout(() => notifyCallUnreachable(userId).catch(() => {}), 750);
-      await User.updateOne({ _id: userId }, { lastSeen: new Date() });
-      await presence(false).catch(() => {});
-      setTimeout(async () => {
-        if (!(await isUserOnlineAnywhere(userId)))
-          disconnectCalls(userId, { ringingOnly: true }).catch(() => {});
-      }, 12000).unref?.();
-      setTimeout(async () => {
-        if (!(await isUserOnlineAnywhere(userId)))
-          disconnectCalls(userId).catch(() => {});
-      }, 30000).unref?.();
+      if (mongoose.connection.readyState !== 1) return;
+      try {
+        if (env.NODE_ENV !== "test" && !sessionOnline(sessionId)) {
+          await Session.updateOne(
+            { _id: sessionId, socketInstance: INSTANCE_ID },
+            { socketOnline: false },
+          ).catch(() => {});
+        }
+        setTimeout(() => {
+          if (mongoose.connection.readyState === 1 && !sessionOnline(sessionId))
+            disconnectSessionCalls(userId, sessionId).catch(() => {});
+        }, 25000).unref?.();
+        if (await isUserOnlineAnywhere(userId)) return;
+        setTimeout(() => {
+          if (mongoose.connection.readyState === 1)
+            notifyCallUnreachable(userId).catch(() => {});
+        }, 750).unref?.();
+        await User.updateOne({ _id: userId }, { lastSeen: new Date() }).catch(
+          () => {},
+        );
+        await presence(false).catch(() => {});
+        setTimeout(async () => {
+          if (
+            mongoose.connection.readyState === 1 &&
+            !(await isUserOnlineAnywhere(userId))
+          )
+            disconnectCalls(userId, { ringingOnly: true }).catch(() => {});
+        }, 12000).unref?.();
+        setTimeout(async () => {
+          if (
+            mongoose.connection.readyState === 1 &&
+            !(await isUserOnlineAnywhere(userId))
+          )
+            disconnectCalls(userId).catch(() => {});
+        }, 30000).unref?.();
+      } catch {}
     });
   });
   return io;

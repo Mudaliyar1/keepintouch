@@ -1370,6 +1370,7 @@ test(
     } finally {
       for (const socket of sockets) socket.disconnect();
       await new Promise((resolve) => realtime.close(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 60));
       await mongoose.connection.dropDatabase();
       await mongoose.disconnect();
       globalThis.fetch = fetchReal;
