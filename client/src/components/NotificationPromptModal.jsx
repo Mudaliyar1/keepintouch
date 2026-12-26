@@ -2,21 +2,28 @@ import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { BellRing } from "lucide-react";
-import { syncPushSubscription } from "../services/push";
-import { showError, store, toast } from "../store";
+import {
+  refreshNativeNotificationStatus,
+  syncPushSubscription,
+} from "../services/push";
+import { isNativeAndroidApp, showError, store, toast } from "../store";
 
 const DISMISS_KEY = "kit_notif_prompt_dismissed";
 
-function shouldPromptNotifications() {
-  if (typeof window === "undefined" || !("Notification" in window)) {
-    return false;
-  }
-  if (Notification.permission !== "default") return false;
+async function shouldPromptNotifications() {
+  if (typeof window === "undefined") return false;
   try {
-    return localStorage.getItem(DISMISS_KEY) !== "true";
+    if (localStorage.getItem(DISMISS_KEY) === "true") return false;
   } catch {
     return false;
   }
+  if (isNativeAndroidApp()) {
+    const status = await refreshNativeNotificationStatus();
+    if (status?.granted) return false;
+    return status?.state !== "denied";
+  }
+  if (!("Notification" in window)) return false;
+  return Notification.permission === "default";
 }
 
 export function NotificationPromptModal() {
@@ -24,11 +31,25 @@ export function NotificationPromptModal() {
   const [enabling, setEnabling] = useState(false);
 
   useEffect(() => {
-    if (!shouldPromptNotifications()) return;
-    const timer = setTimeout(() => {
-      if (shouldPromptNotifications()) setOpen(true);
-    }, 1200);
-    return () => clearTimeout(timer);
+    let active = true;
+    let timer = null;
+    const evaluate = async () => {
+      const ok = await shouldPromptNotifications();
+      if (active) setOpen(ok);
+    };
+    timer = setTimeout(evaluate, isNativeAndroidApp() ? 1800 : 1200);
+    const onNativeUpdate = () => {
+      evaluate();
+    };
+    window.addEventListener("kit-native-permissions-updated", onNativeUpdate);
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+      window.removeEventListener(
+        "kit-native-permissions-updated",
+        onNativeUpdate,
+      );
+    };
   }, []);
 
   useEffect(() => {

@@ -10744,7 +10744,7 @@ body.has-call-bar .admin-layout {
   }
 }
 
-/* Native Android APK polish & Picture-in-Picture layout */
+/* Native Android APK touch & Picture-in-Picture layout */
 html.is-native-apk,
 html.is-native-apk body {
   overscroll-behavior: none;
@@ -10755,21 +10755,6 @@ html.is-native-apk body {
 html.is-native-apk *:not(input):not(textarea):not([contenteditable="true"]) {
   user-select: none;
   -webkit-user-select: none;
-}
-
-html.is-native-apk .workspace,
-html.is-native-apk .chat-layout {
-  height: 100dvh;
-  max-height: 100dvh;
-}
-
-html.is-native-apk .floating-bottom-nav {
-  bottom: max(14px, env(safe-area-inset-bottom));
-}
-
-html.is-native-apk .vid-topbar,
-html.is-native-apk .vc-topbar {
-  padding-top: max(18px, env(safe-area-inset-top));
 }
 
 html.is-native-pip .vid-topbar,

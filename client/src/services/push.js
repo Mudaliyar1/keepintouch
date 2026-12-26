@@ -1,6 +1,15 @@
-import { request } from "../store";
+import { isNativeAndroidApp, request } from "../store";
 
 const DISABLED_KEY = "kit-push-disabled";
+const NATIVE_GRANTED_KEY = "kit-native-notif-granted";
+
+let nativeGrantedCache = (() => {
+  try {
+    return localStorage.getItem(NATIVE_GRANTED_KEY) === "1";
+  } catch {
+    return false;
+  }
+})();
 
 export function pushSupported() {
   return (
@@ -12,15 +21,49 @@ export function pushSupported() {
 }
 
 export function notificationSupported() {
+  if (isNativeAndroidApp()) return true;
   return typeof window !== "undefined" && "Notification" in window;
 }
 
+export async function refreshNativeNotificationStatus() {
+  if (!isNativeAndroidApp()) {
+    return {
+      supported: notificationSupported(),
+      granted:
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "granted",
+      enabled: isBrowserNotificationsEnabled(),
+    };
+  }
+  try {
+    const status =
+      await window.Capacitor?.Plugins?.CallBridge?.getNotificationStatus?.();
+    if (status && typeof status.granted === "boolean") {
+      nativeGrantedCache = status.granted;
+      try {
+        localStorage.setItem(NATIVE_GRANTED_KEY, status.granted ? "1" : "0");
+      } catch {}
+      return {
+        ...status,
+        enabled:
+          status.granted && localStorage.getItem(DISABLED_KEY) !== "1",
+      };
+    }
+  } catch {}
+  return {
+    supported: true,
+    granted: nativeGrantedCache,
+    enabled: nativeGrantedCache && localStorage.getItem(DISABLED_KEY) !== "1",
+  };
+}
+
 export function isBrowserNotificationsEnabled() {
-  return (
-    notificationSupported() &&
-    Notification.permission === "granted" &&
-    localStorage.getItem(DISABLED_KEY) !== "1"
-  );
+  try {
+    if (localStorage.getItem(DISABLED_KEY) === "1") return false;
+  } catch {}
+  if (isNativeAndroidApp()) return nativeGrantedCache;
+  return notificationSupported() && Notification.permission === "granted";
 }
 
 let activePushSubscription = null;
@@ -32,6 +75,15 @@ export function hasActivePushSubscription() {
 export async function showLocalNotification(title, options = {}) {
   if (!isBrowserNotificationsEnabled()) return;
   try {
+    if (isNativeAndroidApp()) {
+      await window.Capacitor?.Plugins?.CallBridge?.showNotification?.({
+        title: title || "Keep in Touch",
+        body: options.body || "",
+        tag: options.tag || "",
+        link: options.data?.link || "/app/chats",
+      });
+      return;
+    }
     if ("serviceWorker" in navigator) {
       const registration = await navigator.serviceWorker.getRegistration();
       if (registration?.active) {
@@ -59,7 +111,11 @@ export async function showLocalNotification(title, options = {}) {
 export async function disablePushSubscription() {
   localStorage.setItem(DISABLED_KEY, "1");
   let endpoint;
-  if ("serviceWorker" in navigator && "PushManager" in window) {
+  if (
+    !isNativeAndroidApp() &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window
+  ) {
     const registration = await navigator.serviceWorker
       .getRegistration()
       .catch(() => null);
@@ -72,10 +128,40 @@ export async function disablePushSubscription() {
     }
   }
   activePushSubscription = null;
-  await request("delete", "/users/push", endpoint ? { endpoint } : {});
+  await request("delete", "/users/push", endpoint ? { endpoint } : {}).catch(
+    () => {},
+  );
 }
 
 export async function syncPushSubscription(askPermission = false) {
+  if (isNativeAndroidApp()) {
+    const bridge = window.Capacitor?.Plugins?.CallBridge;
+    const status = await bridge?.getNotificationStatus?.();
+    let granted = Boolean(status?.granted);
+    if (!granted && askPermission) {
+      const requested = await bridge?.requestNotificationPermission?.();
+      granted = Boolean(requested?.granted);
+      if (!granted && requested?.blocked) {
+        nativeGrantedCache = false;
+        try {
+          localStorage.setItem(NATIVE_GRANTED_KEY, "0");
+        } catch {}
+        await bridge?.openNotificationSettings?.().catch(() => {});
+        throw new Error(
+          "Allow notifications for Keep in Touch in Android Settings, then try again.",
+        );
+      }
+    }
+    nativeGrantedCache = granted;
+    try {
+      localStorage.setItem(NATIVE_GRANTED_KEY, granted ? "1" : "0");
+    } catch {}
+    if (!granted) {
+      throw new Error("Notification permission was not granted");
+    }
+    localStorage.removeItem(DISABLED_KEY);
+    return { mode: "native", subscription: null };
+  }
   if (!notificationSupported())
     throw new Error("Notifications are unavailable in this browser");
   let permission = Notification.permission;

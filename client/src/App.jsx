@@ -64,6 +64,7 @@ import {
 import {
   hasActivePushSubscription,
   isBrowserNotificationsEnabled,
+  refreshNativeNotificationStatus,
   showLocalNotification,
   syncPushSubscription,
 } from "./services/push";
@@ -180,6 +181,7 @@ function Runtime() {
   const user = useSelector((state) => state.user);
   const settings = useSelector((state) => state.settings);
   const audio = useRef(null);
+  const navigate = useNavigate();
   const location = useLocation();
   const locationPath = useRef(location.pathname);
   locationPath.current = location.pathname;
@@ -208,22 +210,38 @@ function Runtime() {
       return false;
     };
     const onResumeRefresh = () => {
-      if (document.visibilityState === "visible" && isPwaStandalone()) {
-        refresh().catch(() => {});
+      if (document.visibilityState === "visible") {
+        refreshNativeNotificationStatus().catch(() => {});
+        if (isPwaStandalone()) refresh().catch(() => {});
       }
+    };
+    const onPermRefresh = () => {
+      refreshNativeNotificationStatus().catch(() => {});
+    };
+    const onNativeNavigate = (event) => {
+      const target = typeof event?.detail === "string" ? event.detail : "";
+      if (target.startsWith("/app")) navigate(target);
     };
     document.addEventListener("visibilitychange", onResumeRefresh);
     window.addEventListener("online", onResumeRefresh);
+    window.addEventListener("kit-native-permissions-updated", onPermRefresh);
+    window.addEventListener("kit-navigate", onNativeNavigate);
     return () => {
       delete window.__kitHandleBack;
       document.removeEventListener("visibilitychange", onResumeRefresh);
       window.removeEventListener("online", onResumeRefresh);
+      window.removeEventListener("kit-native-permissions-updated", onPermRefresh);
+      window.removeEventListener("kit-navigate", onNativeNavigate);
     };
   }, []);
   useEffect(() => {
-    if (user?._id && isBrowserNotificationsEnabled()) {
-      syncPushSubscription(false).catch(() => {});
-    }
+    refreshNativeNotificationStatus()
+      .then((status) => {
+        if (user?._id && (status?.enabled || isBrowserNotificationsEnabled())) {
+          syncPushSubscription(false).catch(() => {});
+        }
+      })
+      .catch(() => {});
   }, [user?._id]);
   useEffect(() => {
     const unlock = () => {

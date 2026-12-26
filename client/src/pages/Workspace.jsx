@@ -58,10 +58,12 @@ import {
   disablePushSubscription,
   isBrowserNotificationsEnabled,
   notificationSupported,
+  refreshNativeNotificationStatus,
   syncPushSubscription,
 } from "../services/push";
 import {
   clearSession,
+  isNativeAndroidApp,
   profile,
   request,
   showError,
@@ -1292,6 +1294,24 @@ export function UserSettings() {
   }
   const [pushNotice, setPushNotice] = useState("");
   const [pushEnabled, setPushEnabled] = useState(isBrowserNotificationsEnabled);
+  const nativeApk = isNativeAndroidApp();
+  useEffect(() => {
+    const syncPushState = () => {
+      refreshNativeNotificationStatus()
+        .then(() => setPushEnabled(isBrowserNotificationsEnabled()))
+        .catch(() => {});
+    };
+    syncPushState();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") syncPushState();
+    };
+    window.addEventListener("kit-native-permissions-updated", syncPushState);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("kit-native-permissions-updated", syncPushState);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
   async function enablePush() {
     try {
       const result = await syncPushSubscription(true);
@@ -1301,7 +1321,9 @@ export function UserSettings() {
         toast(
           result.mode === "push"
             ? "Push notifications enabled"
-            : "Browser notifications enabled",
+            : nativeApk
+              ? "Notifications enabled"
+              : "Browser notifications enabled",
         ),
       );
     } catch (err) {
@@ -1314,7 +1336,13 @@ export function UserSettings() {
       await disablePushSubscription();
       setPushEnabled(false);
       setPushNotice("");
-      store.dispatch(toast("Browser notifications disabled"));
+      store.dispatch(
+        toast(
+          nativeApk
+            ? "Notifications disabled"
+            : "Browser notifications disabled",
+        ),
+      );
     } catch (err) {
       showError(err);
     }
@@ -1739,7 +1767,9 @@ export function UserSettings() {
                       className="btn btn-outline kit-dark-outline mt-3"
                       onClick={disablePush}
                     >
-                      Disable browser notifications
+                      {nativeApk
+                        ? "Disable app notifications"
+                        : "Disable browser notifications"}
                     </button>
                   ) : (
                     <button
@@ -1747,7 +1777,9 @@ export function UserSettings() {
                       className="cream-pill-btn mt-3"
                       onClick={enablePush}
                     >
-                      Enable browser notifications
+                      {nativeApk
+                        ? "Enable app notifications"
+                        : "Enable browser notifications"}
                     </button>
                   )}
                   {pushNotice && <p className="kit-sub mt-2">{pushNotice}</p>}
