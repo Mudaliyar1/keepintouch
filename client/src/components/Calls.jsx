@@ -306,6 +306,8 @@ export function CallsProvider({ children }) {
   const audioMenuRef = useRef(null);
   const [camera, setCamera] = useState(true);
   const [switchingMode, setSwitchingMode] = useState(false);
+  const nativeScreenCleanupRef = useRef(null);
+  const nativeScreenStoppedRef = useRef(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [isRemoteScreenSharing, setIsRemoteScreenSharing] = useState(false);
   const [remoteScreenIds, setRemoteScreenIds] = useState(() => new Set());
@@ -823,6 +825,11 @@ export function CallsProvider({ children }) {
   }
   async function stopScreenShare() {
     const active = current.current;
+    if (nativeScreenCleanupRef.current) {
+      const teardown = nativeScreenCleanupRef.current;
+      nativeScreenCleanupRef.current = null;
+      await teardown().catch(() => {});
+    }
     const screenStream = screenStreamRef.current;
     if (screenStream) {
       screenStream.getTracks().forEach((t) => {
@@ -912,17 +919,110 @@ export function CallsProvider({ children }) {
     }
     store.dispatch(toast("Screen sharing stopped"));
   }
+  async function acquireNativeAndroidScreenStream() {
+    const plugin = window.Capacitor?.Plugins?.ScreenShare;
+    if (!plugin) return null;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 720;
+    canvas.height = 1280;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Unable to initialize screen canvas");
+
+    ctx.fillStyle = "#0e0907";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    let active = true;
+    let drawing = false;
+    let frameHandle = null;
+    let stopHandle = null;
+
+    const drawFrame = (dataUrl, w, h) => {
+      if (!active || !dataUrl || drawing) return;
+      drawing = true;
+      const img = new Image();
+      img.onload = () => {
+        if (active) {
+          const nextW = w || img.naturalWidth || 720;
+          const nextH = h || img.naturalHeight || 1280;
+          if (canvas.width !== nextW || canvas.height !== nextH) {
+            canvas.width = nextW;
+            canvas.height = nextH;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        }
+        drawing = false;
+      };
+      img.onerror = () => {
+        drawing = false;
+      };
+      img.src = dataUrl;
+    };
+
+    const cleanupBridge = async (notifySystem = true) => {
+      if (!active) return;
+      active = false;
+      try {
+        await frameHandle?.remove?.();
+      } catch {}
+      try {
+        await stopHandle?.remove?.();
+      } catch {}
+      frameHandle = null;
+      stopHandle = null;
+      if (notifySystem) {
+        try {
+          await plugin.stop();
+        } catch {}
+      }
+    };
+
+    frameHandle = await plugin.addListener("screenFrame", (payload) => {
+      drawFrame(payload?.dataUrl, payload?.width, payload?.height);
+    });
+    stopHandle = await plugin.addListener("screenStopped", () => {
+      if (!active || nativeScreenStoppedRef.current) return;
+      nativeScreenStoppedRef.current = true;
+      cleanupBridge(false)
+        .then(() => stopScreenShare())
+        .catch(() => {})
+        .finally(() => {
+          nativeScreenStoppedRef.current = false;
+        });
+    });
+
+    try {
+      await plugin.start();
+    } catch (err) {
+      await cleanupBridge(false);
+      throw err;
+    }
+
+    if (typeof canvas.captureStream !== "function") {
+      await cleanupBridge(true);
+      throw new Error("Screen capture stream is unavailable on this WebView");
+    }
+
+    const captured = canvas.captureStream(15);
+    nativeScreenCleanupRef.current = () => cleanupBridge(true);
+    return captured;
+  }
+
   async function startScreenShare() {
     const active = current.current;
     if (!active || active.otherDevice) return;
-    if (!navigator.mediaDevices?.getDisplayMedia) {
+    const hasNativeBridge = Boolean(
+      window.Capacitor?.isNativePlatform?.() &&
+        window.Capacitor?.Plugins?.ScreenShare,
+    );
+    if (!hasNativeBridge && !navigator.mediaDevices?.getDisplayMedia) {
       const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
       store.dispatch(
         toast(
           !window.isSecureContext
             ? "Screen sharing requires an HTTPS or localhost connection"
             : isMobile
-              ? "Mobile browsers & PWAs do not support screen sharing (Android Chrome & iOS Safari restrict OS screen capture). Use a desktop browser/PWA to share your screen."
+              ? "Screen sharing works in the Keep in Touch Android app (.apk) or desktop browser."
               : "Screen sharing isn't supported in this browser or PWA window",
         ),
       );
@@ -930,17 +1030,21 @@ export function CallsProvider({ children }) {
     }
     try {
       let display;
-      try {
-        display = await navigator.mediaDevices.getDisplayMedia({
-          video: { cursor: "always" },
-          audio: false,
-        });
-      } catch (firstErr) {
-        if (firstErr?.name === "NotAllowedError") throw firstErr;
-        display = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: false,
-        });
+      if (hasNativeBridge) {
+        display = await acquireNativeAndroidScreenStream();
+      } else {
+        try {
+          display = await navigator.mediaDevices.getDisplayMedia({
+            video: { cursor: "always" },
+            audio: false,
+          });
+        } catch (firstErr) {
+          if (firstErr?.name === "NotAllowedError") throw firstErr;
+          display = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: false,
+          });
+        }
       }
       const track = display.getVideoTracks()[0];
       if (!track) {
@@ -1027,7 +1131,11 @@ export function CallsProvider({ children }) {
       );
       store.dispatch(toast("Sharing your screen"));
     } catch (err) {
-      if (err?.name === "NotAllowedError") {
+      if (
+        err?.name === "NotAllowedError" ||
+        err?.code === "CANCELLED" ||
+        /cancel/i.test(err?.message || "")
+      ) {
         if (/system|denied|capture/i.test(err?.message || "")) {
           store.dispatch(
             toast("Screen recording permission was denied by the device"),

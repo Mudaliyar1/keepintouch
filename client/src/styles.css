@@ -9682,6 +9682,13 @@ body.has-call-bar .admin-layout {
   border-radius: 16px;
   background: var(--bg);
 }
+.install-instructions-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 20px;
+}
 
 /* ==========================================================================
    Responsive Breakpoints

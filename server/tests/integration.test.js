@@ -275,6 +275,27 @@ test(
         body: unsupported,
       });
       assert.equal(rejected.status, 415);
+      // Capacitor origin allowed for Android APK while untrusted cross-origin is denied
+      const capOriginAllowed = await fetchReal(`${origin}/api/chat/direct`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aToken}`,
+          origin: "https://localhost",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ user: bId }),
+      });
+      assert.equal(capOriginAllowed.status, 200);
+      const evilOriginDenied = await fetchReal(`${origin}/api/chat/direct`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aToken}`,
+          origin: "https://evil.example",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ user: bId }),
+      });
+      assert.equal(evilOriginDenied.status, 403);
       const illegal = connectSocket(origin, {
         transports: ["websocket"],
         auth: { token: "invalid" },

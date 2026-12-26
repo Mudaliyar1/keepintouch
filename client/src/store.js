@@ -5,9 +5,15 @@ import { io } from "socket.io-client";
 const PWA_USER_KEY = "kit-pwa-user";
 const PWA_REFRESH_KEY = "kit-pwa-refresh";
 
+export function isNativeAndroidApp() {
+  if (typeof window === "undefined") return false;
+  return Boolean(window.Capacitor?.isNativePlatform?.());
+}
+
 export function isPwaStandalone() {
   if (typeof window === "undefined") return false;
   return (
+    isNativeAndroidApp() ||
     window.matchMedia?.("(display-mode: standalone)")?.matches ||
     window.navigator.standalone === true
   );

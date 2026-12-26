@@ -140,6 +140,14 @@ export function allowedOrigin(origin, req) {
         return true;
     } catch {}
   }
+  if (
+    parsed.origin === "https://localhost" ||
+    parsed.origin === "http://localhost" ||
+    parsed.origin === "capacitor://localhost" ||
+    parsed.origin === "ionic://localhost"
+  ) {
+    return true;
+  }
   const host = req?.get?.("host") || req?.headers?.host;
   if (host && parsed.host === host) {
     if (env.NODE_ENV !== "production" || parsed.protocol === "https:")

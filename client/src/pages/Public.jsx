@@ -877,7 +877,11 @@ export function Install() {
       <div className="article-grid">
         {[
           [
-            "Android",
+            "Android App (.apk)",
+            "Tap Download Android App (.apk) above to install the native Android app with mobile screen sharing support.",
+          ],
+          [
+            "Android (PWA)",
             "Open the site in Chrome, tap the menu and choose Install app or Add to Home screen.",
           ],
           [

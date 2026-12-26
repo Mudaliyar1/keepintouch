@@ -341,9 +341,20 @@ export function Modal({ title, children, close, className = "" }) {
     document.body,
   );
 }
+export const ANDROID_APK_URL =
+  import.meta.env.VITE_ANDROID_APK_URL ||
+  "https://github.com/Mudaliyar1/keepintouch/releases/latest/download/KeepInTouch.apk";
+
 let installEvent;
 let installedThisSession = false;
-const standalone = () => window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const isNativeApp = () =>
+  Boolean(typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.());
+const isAndroidBrowser = () =>
+  typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent || "");
+const standalone = () =>
+  isNativeApp() ||
+  window.matchMedia("(display-mode: standalone)").matches ||
+  navigator.standalone === true;
 window.addEventListener("beforeinstallprompt", (event) => {
   event.preventDefault();
   installEvent = event;
@@ -366,7 +377,23 @@ export function InstallButton({ instructions = false, compact = false, className
     return () => { window.removeEventListener("kit-install", update); mode.removeEventListener("change", update); };
   }, []);
   const classes = compact ? `install-compact ${className}` : `btn btn-outline install-app-button ${className}`;
-  if (installed) return instructions ? <p className="success-text">Keep in Touch is installed.</p> : null;
+  if (isNativeApp()) return null;
+  if (installed) {
+    return instructions ? (
+      <div className="install-instructions-actions">
+        <p className="success-text">Keep in Touch is installed.</p>
+        {isAndroidBrowser() && (
+          <a
+            className="cream-pill-btn"
+            href={ANDROID_APK_URL}
+            download="KeepInTouch.apk"
+          >
+            <Download size={17} /> Download Android App (.apk)
+          </a>
+        )}
+      </div>
+    ) : null;
+  }
   return available ? (
     <>
     <button
@@ -391,14 +418,42 @@ export function InstallButton({ instructions = false, compact = false, className
         } catch { showError(new Error("Open the browser menu to install Keep in Touch.")); }
         finally { setShowInstall(false); }
           }}><Download size={17} /> Install app</button>
+          {isAndroidBrowser() && (
+            <a
+              className="btn btn-outline"
+              href={ANDROID_APK_URL}
+              download="KeepInTouch.apk"
+            >
+              <Download size={17} /> Download Android App (.apk)
+            </a>
+          )}
         </div>
       </Modal>
     )}
     </>
   ) : instructions ? (
-    <p className="muted">
-      Use the installation instructions for your device below.
-    </p>
+    <div className="install-instructions-actions">
+      <p className="muted">
+        Use the installation instructions for your device below.
+      </p>
+      <a
+        className="cream-pill-btn"
+        href={ANDROID_APK_URL}
+        download="KeepInTouch.apk"
+      >
+        <Download size={17} /> Download Android App (.apk)
+      </a>
+    </div>
+  ) : isAndroidBrowser() ? (
+    <a
+      className={classes}
+      href={ANDROID_APK_URL}
+      download="KeepInTouch.apk"
+      aria-label="Download Android APK"
+      title="Download Android App"
+    >
+      <Download size={17} /> <span>Download app</span>
+    </a>
   ) : (
     <Link className={classes} to="/install" aria-label="Install Keep in Touch" title="Install app">
       <Download size={17} /> <span>Install app</span>

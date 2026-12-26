@@ -83,8 +83,12 @@ function ServiceWorker() {
   const [dismissed, setDismissed] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updateError, setUpdateError] = useState(false);
+  const nativeApp = Boolean(
+    typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.(),
+  );
   const [pwa, setPwa] = useState(
     () =>
+      nativeApp ||
       window.matchMedia("(display-mode: standalone)").matches ||
       navigator.standalone === true,
   );
@@ -113,7 +117,7 @@ function ServiceWorker() {
     const change = () => setOnline(navigator.onLine);
     const mode = window.matchMedia("(display-mode: standalone)");
     const modeChange = () =>
-      setPwa(mode.matches || navigator.standalone === true);
+      setPwa(nativeApp || mode.matches || navigator.standalone === true);
     window.addEventListener("online", change);
     window.addEventListener("offline", change);
     mode.addEventListener("change", modeChange);
@@ -144,7 +148,7 @@ function ServiceWorker() {
           You’re offline. Messaging and calling need an internet connection.
         </div>
       )}
-      {needRefresh && !dismissed && (
+      {!nativeApp && needRefresh && !dismissed && (
         <div className="update-banner" role="status">
           <span className="update-banner-copy"><strong>{updateError ? "Update could not finish" : "Update available"}</strong><small>{updateError ? "Please try again." : "A newer version of Kit is ready."}</small></span>
           <button

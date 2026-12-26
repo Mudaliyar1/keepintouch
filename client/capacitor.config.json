@@ -1,0 +1,12 @@
+{
+  "appId": "com.keepintouch.app",
+  "appName": "Keep in Touch",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "hostname": "localhost"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}
