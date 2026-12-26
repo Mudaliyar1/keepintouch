@@ -76,17 +76,10 @@ jobs:
           name: KeepInTouch-apk
           path: KeepInTouch.apk
 
-      - name: Update latest release tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -f android-latest
-          git push origin android-latest --force
-
       - name: Publish direct download Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: android-latest
+          tag_name: apk-v1.0.${{ github.run_number }}
           name: Keep in Touch Android APK (1.0.${{ github.run_number }})
           body: |
             VersionCode: ${{ github.run_number }}

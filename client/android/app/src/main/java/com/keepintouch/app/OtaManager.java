@@ -167,7 +167,9 @@ public final class OtaManager {
             result.put("version", version);
             return result;
         } catch (Exception e) {
-            result.put("updated", false);
+            try {
+                result.put("updated", false);
+            } catch (Exception ignored) {}
             return result;
         }
     }
