@@ -8203,7 +8203,8 @@ body.has-call-bar .dynamic-island {
   width: 100%;
   height: 100%;
   display: block;
-  object-fit: cover;
+  object-fit: contain;
+  background: #0e0907;
   transition: opacity 0.18s ease;
 }
 .vc-tile-avatar-wrap {
@@ -8662,6 +8663,12 @@ body.has-call-bar .dynamic-island {
   height: 100dvh;
   background: #0e0907;
   overflow: hidden;
+  padding: max(68px, calc(env(safe-area-inset-top) + 56px)) 14px
+    max(98px, calc(env(safe-area-inset-bottom) + 86px));
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 .vid-stage.is-group {
   padding: max(76px, calc(env(safe-area-inset-top) + 64px)) 12px
@@ -8670,11 +8677,12 @@ body.has-call-bar .dynamic-island {
   display: flex;
 }
 .vid-remote-video {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100dvh;
-  object-fit: cover;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 18px;
   background: #0e0907;
   transition: opacity 0.25s ease;
   transform: none;

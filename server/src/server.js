@@ -3,13 +3,17 @@ import mongoose from "mongoose";
 import app from "./app.js";
 import { env } from "./config.js";
 import { attachSockets } from "./sockets/index.js";
+import { stopRealtime } from "./services/social.js";
 import { cleanupMedia } from "./routes/media.js";
 import { Call } from "./models.js";
 
 await mongoose.connect(env.MONGODB_URI);
 await Promise.all(Object.values(mongoose.models).map((model) => model.init()));
 await Call.updateMany(
-  { status: { $in: ["ringing", "answered"] } },
+  {
+    status: "ringing",
+    createdAt: { $lt: new Date(Date.now() - 45_000) },
+  },
   { status: "missed", endedAt: new Date() },
 );
 const server = http.createServer(app);
@@ -23,6 +27,7 @@ const job = setInterval(
 );
 async function shutdown() {
   clearInterval(job);
+  stopRealtime();
   await new Promise((resolve) => io.close(resolve));
   await mongoose.disconnect();
   process.exit(0);

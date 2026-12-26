@@ -95,6 +95,9 @@ export const Session = model("Session", {
   revokedAt: Date,
   remember: Boolean,
   pwa: { type: Boolean, default: false },
+  socketOnline: { type: Boolean, default: false },
+  socketInstance: String,
+  socketSeenAt: Date,
 });
 export const Connection = model(
   "Connection",
@@ -226,6 +229,11 @@ export const Call = model(
     recipient: id("User"),
     participants: [id("User")],
     joined: [id("User")],
+    ringing: [id("User")],
+    manualRings: [id("User")],
+    callerSession: String,
+    recipientSession: String,
+    memberSessions: [{ user: String, session: String, _id: false }],
     group: { type: Boolean, default: false },
     conversation: id("Conversation"),
     type: { type: String, enum: ["voice", "video"] },
@@ -239,6 +247,22 @@ export const Call = model(
     [{ participants: 1, createdAt: -1 }, {}],
     [{ conversation: 1, _id: -1 }, {}],
   ],
+);
+export const RealtimeEvent = model(
+  "RealtimeEvent",
+  {
+    instanceId: { type: String, required: true, index: true },
+    kind: {
+      type: String,
+      enum: ["user", "session", "otherSessions"],
+      required: true,
+    },
+    target: { type: String, required: true },
+    exceptSession: String,
+    event: { type: String, required: true },
+    data: Schema.Types.Mixed,
+    expiresAt: { type: Date, expires: 0 },
+  },
 );
 export const Notification = model("Notification", {
   user: id("User", { index: true }),

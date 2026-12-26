@@ -1216,6 +1216,41 @@ test(
         (await req("get", `/media/${groupMedia.id}`, undefined, dToken)).status,
         200,
       );
+      // Batch avatar URL endpoint returns deterministic long-lived signed URLs
+      const avatarMedia = await Media.create({
+        publicId: "qa/alice-avatar",
+        resourceType: "image",
+        deliveryType: "private",
+        format: "png",
+        filename: "alice-avatar.png",
+        mime: "image/png",
+        bytes: 120,
+        uploader: aId,
+        category: "avatar",
+      });
+      await User.updateOne({ _id: aId }, { avatar: avatarMedia._id });
+      const avBatch1 = await req(
+        "post",
+        "/media/avatars",
+        { ids: [avatarMedia.id, groupMedia.id] },
+        bToken,
+      );
+      const avBatch2 = await req(
+        "post",
+        "/media/avatars",
+        { ids: [avatarMedia.id] },
+        bToken,
+      );
+      assert.equal(avBatch1.status, 200);
+      assert.ok(avBatch1.data.items[avatarMedia.id]?.url);
+      assert.equal(avBatch1.data.items[groupMedia.id], undefined);
+      assert.equal(
+        avBatch1.data.items[avatarMedia.id].url,
+        avBatch2.data.items[avatarMedia.id]?.url,
+      );
+      assert.ok(
+        avBatch1.data.items[avatarMedia.id].expiresAt > Date.now() + 20 * 3600_000,
+      );
       // Delete chat from Recent Chat: removes conversation + history from caller's side, keeps friend & peer history
       assert.equal(
         (await req("patch", `/chat/${id}/settings`, { delete: true }, aToken)).status,

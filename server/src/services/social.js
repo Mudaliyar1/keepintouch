@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import mongoose from "mongoose";
 import {
   Block,
   Connection,
@@ -5,15 +7,104 @@ import {
   Member,
   Notification,
   PushSubscription,
+  RealtimeEvent,
+  Session,
   User,
 } from "../models.js";
 import { env } from "../config.js";
 import { fail, pair, publicUser } from "../security.js";
 import webpush from "web-push";
 
+export const INSTANCE_ID = crypto.randomUUID();
+
 let io;
+let changeStream;
+let pollTimer;
+let lastPolledId = null;
+
+function deliverLocal(kind, target, exceptSession, event, data) {
+  if (!io) return;
+  if (kind === "user") io.to(`user:${target}`).emit(event, data);
+  else if (kind === "session") io.to(`session:${target}`).emit(event, data);
+  else if (kind === "otherSessions")
+    io.to(`user:${target}`).except(`session:${exceptSession}`).emit(event, data);
+}
+
+function relayRemote(kind, target, event, data, exceptSession = null) {
+  if (!io || env.NODE_ENV === "test") return;
+  RealtimeEvent.create({
+    instanceId: INSTANCE_ID,
+    kind,
+    target: String(target),
+    ...(exceptSession ? { exceptSession: String(exceptSession) } : {}),
+    event,
+    data,
+    expiresAt: new Date(Date.now() + 60_000),
+  }).catch(() => {});
+}
+
+function startPollingFallback() {
+  if (pollTimer || env.NODE_ENV === "test") return;
+  if (!lastPolledId) lastPolledId = new mongoose.Types.ObjectId();
+  pollTimer = setInterval(async () => {
+    if (!io) return;
+    try {
+      const rows = await RealtimeEvent.find({
+        _id: { $gt: lastPolledId },
+        instanceId: { $ne: INSTANCE_ID },
+      })
+        .sort({ _id: 1 })
+        .limit(100)
+        .lean();
+      for (const row of rows) {
+        lastPolledId = row._id;
+        deliverLocal(
+          row.kind,
+          row.target,
+          row.exceptSession,
+          row.event,
+          row.data,
+        );
+      }
+    } catch {}
+  }, 400);
+  pollTimer.unref?.();
+}
+
+export function stopRealtime() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (changeStream) {
+    changeStream.close().catch(() => {});
+    changeStream = null;
+  }
+}
+
 export function setRealtime(server) {
+  stopRealtime();
   io = server;
+  if (!server || env.NODE_ENV === "test") return;
+  try {
+    changeStream = RealtimeEvent.watch([
+      { $match: { operationType: "insert" } },
+    ]);
+    changeStream.on("change", (change) => {
+      const doc = change?.fullDocument;
+      if (!doc || doc.instanceId === INSTANCE_ID) return;
+      deliverLocal(doc.kind, doc.target, doc.exceptSession, doc.event, doc.data);
+    });
+    changeStream.on("error", () => {
+      if (changeStream) {
+        changeStream.close().catch(() => {});
+        changeStream = null;
+      }
+      startPollingFallback();
+    });
+  } catch {
+    startPollingFallback();
+  }
 }
 export function realtimeReady() {
   return Boolean(io?.httpServer?.listening);
@@ -24,14 +115,44 @@ export function userOnline(user) {
 export function sessionOnline(session) {
   return Boolean(session && io?.sockets.adapter.rooms.get(`session:${session}`)?.size);
 }
+export async function isUserOnlineAnywhere(user) {
+  if (userOnline(user)) return true;
+  if (env.NODE_ENV === "test") return false;
+  return Boolean(
+    await Session.exists({
+      user,
+      socketOnline: true,
+      revokedAt: null,
+      expiresAt: { $gt: new Date() },
+      socketSeenAt: { $gt: new Date(Date.now() - 45_000) },
+    }),
+  );
+}
+export async function isSessionOnlineAnywhere(session) {
+  if (!session) return false;
+  if (sessionOnline(session)) return true;
+  if (env.NODE_ENV === "test") return false;
+  return Boolean(
+    await Session.exists({
+      _id: session,
+      socketOnline: true,
+      revokedAt: null,
+      expiresAt: { $gt: new Date() },
+      socketSeenAt: { $gt: new Date(Date.now() - 45_000) },
+    }),
+  );
+}
 export function emitUser(user, event, data) {
-  io?.to(`user:${user}`).emit(event, data);
+  deliverLocal("user", String(user), null, event, data);
+  relayRemote("user", String(user), event, data);
 }
 export function emitSession(session, event, data) {
-  io?.to(`session:${session}`).emit(event, data);
+  deliverLocal("session", String(session), null, event, data);
+  relayRemote("session", String(session), event, data);
 }
 export function emitOtherSessions(user, session, event, data) {
-  io?.to(`user:${user}`).except(`session:${session}`).emit(event, data);
+  deliverLocal("otherSessions", String(user), String(session), event, data);
+  relayRemote("otherSessions", String(user), event, data, String(session));
 }
 export async function pushUser(user, payload) {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT)
@@ -161,10 +282,12 @@ export async function visibleUser(
     ...(can("avatar") && { avatar: target.avatar }),
     ...(can("about") && { about: target.about }),
     ...(can("lastSeen") && { lastSeen: target.lastSeen }),
-    ...(can("online") && {
-      availability: target.availability,
-      online: userOnline(target.id),
-    }),
+    ...(can("online")
+      ? {
+          availability: target.availability,
+          online: await isUserOnlineAnywhere(target.id),
+        }
+      : {}),
   };
 }
 export async function requireMember(user, conversationId, action) {

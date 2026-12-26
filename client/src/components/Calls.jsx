@@ -686,12 +686,22 @@ export function CallsProvider({ children }) {
     if (!active || active.otherDevice || active.status !== "answered" || switchingMode) {
       return;
     }
-    const conn = pc.current;
-    if (!conn) return;
+    const peerEntries = [...peersRef.current.entries()].filter(
+      ([key]) => !(active.group && key === "__primary__"),
+    );
+    if (pc.current && !peerEntries.some(([, c]) => c === pc.current)) {
+      peerEntries.push([active.group ? active.peer?._id || "" : "", pc.current]);
+    }
+    if (!peerEntries.length) return;
+
+    const hasLiveLocalVideo = Boolean(
+      local.current?.getVideoTracks().some((t) => t.readyState === "live"),
+    );
+    const wantsEnable = !hasLiveLocalVideo || active.type !== "video";
     setSwitchingMode(true);
     try {
-      if (active.type !== "video") {
-        // Voice -> Video
+      if (wantsEnable) {
+        // Acquire camera and negotiate sendrecv video across all active peers
         const videoStream = await acquireMedia({
           video: { facingMode: facingModeRef.current || "user" },
         });
@@ -711,21 +721,43 @@ export function CallsProvider({ children }) {
         }
         setStream(new MediaStream(localStream.getTracks()));
 
-        const sender = conn
-          .getSenders()
-          .find((s) => s.track?.kind === "video");
-        if (sender) {
-          await sender.replaceTrack(newTrack);
-        } else {
-          conn.addTrack(newTrack, localStream);
+        for (const [peerId, conn] of peerEntries) {
+          if (!conn || conn.connectionState === "closed") continue;
+          try {
+            const videoTransceiver = conn
+              .getTransceivers?.()
+              .find(
+                (t) =>
+                  t.sender?.track?.kind === "video" ||
+                  t.receiver?.track?.kind === "video",
+              );
+            const sender =
+              videoTransceiver?.sender ||
+              conn.getSenders().find((s) => s.track?.kind === "video");
+            if (videoTransceiver) {
+              videoTransceiver.direction = "sendrecv";
+              await videoTransceiver.sender.replaceTrack(newTrack);
+            } else if (sender) {
+              await sender.replaceTrack(newTrack);
+            } else {
+              conn.addTrack(newTrack, localStream);
+            }
+            if (conn.signalingState === "have-local-offer") {
+              try {
+                await conn.setLocalDescription({ type: "rollback" });
+              } catch {}
+            }
+            const offer = await conn.createOffer();
+            await conn.setLocalDescription(offer);
+            await emit("call:offer", {
+              id: active._id,
+              ...(active.group && peerId ? { target: peerId } : {}),
+              signal: { type: offer.type, sdp: offer.sdp },
+            });
+          } catch (err) {
+            console.warn("Video enable failed for peer", peerId, err);
+          }
         }
-
-        const offer = await conn.createOffer();
-        await conn.setLocalDescription(offer);
-        await emit("call:offer", {
-          id: active._id,
-          signal: { type: offer.type, sdp: offer.sdp },
-        });
 
         cameraRef.current = true;
         setCamera(true);
@@ -745,22 +777,39 @@ export function CallsProvider({ children }) {
           });
           setStream(new MediaStream(localStream.getTracks()));
         }
-        const sender = conn
-          .getSenders()
-          .find((s) => s.track?.kind === "video");
-        if (sender) {
-          if (typeof conn.removeTrack === "function") {
-            conn.removeTrack(sender);
-          } else {
-            await sender.replaceTrack(null);
-          }
+        for (const [peerId, conn] of peerEntries) {
+          if (!conn || conn.connectionState === "closed") continue;
+          try {
+            const videoTransceiver = conn
+              .getTransceivers?.()
+              .find(
+                (t) =>
+                  t.sender?.track?.kind === "video" ||
+                  t.receiver?.track?.kind === "video",
+              );
+            const sender =
+              videoTransceiver?.sender ||
+              conn.getSenders().find((s) => s.track?.kind === "video");
+            if (sender) {
+              await sender.replaceTrack(null);
+            }
+            if (videoTransceiver) {
+              videoTransceiver.direction = "recvonly";
+            }
+            if (conn.signalingState === "have-local-offer") {
+              try {
+                await conn.setLocalDescription({ type: "rollback" });
+              } catch {}
+            }
+            const offer = await conn.createOffer();
+            await conn.setLocalDescription(offer);
+            await emit("call:offer", {
+              id: active._id,
+              ...(active.group && peerId ? { target: peerId } : {}),
+              signal: { type: offer.type, sdp: offer.sdp },
+            });
+          } catch {}
         }
-        const offer = await conn.createOffer();
-        await conn.setLocalDescription(offer);
-        await emit("call:offer", {
-          id: active._id,
-          signal: { type: offer.type, sdp: offer.sdp },
-        });
 
         cameraRef.current = false;
         setCamera(false);
@@ -867,8 +916,15 @@ export function CallsProvider({ children }) {
     const active = current.current;
     if (!active || active.otherDevice) return;
     if (!navigator.mediaDevices?.getDisplayMedia) {
+      const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
       store.dispatch(
-        toast("Screen sharing isn't supported in this browser or PWA window"),
+        toast(
+          !window.isSecureContext
+            ? "Screen sharing requires an HTTPS or localhost connection"
+            : isMobile
+              ? "Mobile browsers & PWAs do not support screen sharing (Android Chrome & iOS Safari restrict OS screen capture). Use a desktop browser/PWA to share your screen."
+              : "Screen sharing isn't supported in this browser or PWA window",
+        ),
       );
       return;
     }
@@ -1088,10 +1144,12 @@ export function CallsProvider({ children }) {
       setAddLoading(false);
     }
   }
-  function toggleCamera() {
-    const tracks = local.current?.getVideoTracks() || [];
+  async function toggleCamera() {
+    const tracks = (local.current?.getVideoTracks() || []).filter(
+      (t) => t.readyState === "live",
+    );
     if (!tracks.length) {
-      store.dispatch(toast("Turn on video call to enable your camera"));
+      await toggleVideoMode();
       return;
     }
     const nextCamera = !cameraRef.current;
@@ -1251,6 +1309,11 @@ export function CallsProvider({ children }) {
   function setLocalMedia(value) {
     local.current = value;
     setStream(value);
+    const hasLiveVideo = Boolean(
+      value?.getVideoTracks?.().some((t) => t.readyState === "live" && t.enabled),
+    );
+    cameraRef.current = hasLiveVideo;
+    setCamera(hasLiveVideo);
   }
   async function signalEnd(id, reject = false) {
     const action = reject ? "reject" : "end";
@@ -3804,7 +3867,11 @@ export function CallsProvider({ children }) {
                       />
                     </div>
                   )}
-                  {!miniShowsRemote && !screenSharing && !miniIsScreen && camera && (
+                  {!miniShowsRemote &&
+                    !screenSharing &&
+                    !miniIsScreen &&
+                    camera &&
+                    localHasVideo && (
                     <button
                       type="button"
                       className="vid-self-flip"

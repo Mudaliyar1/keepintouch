@@ -2,7 +2,7 @@ import { Server } from "socket.io";
 import { z } from "zod";
 import { env } from "../config.js";
 import { allowedOrigin, authenticate, objectId } from "../security.js";
-import { Member, User, Connection } from "../models.js";
+import { Member, User, Connection, Session } from "../models.js";
 import { receipt, sendMessage, syncPendingDeliveries } from "../routes/chat.js";
 import {
   callEvent,
@@ -13,9 +13,11 @@ import {
   restoreIncomingCall,
 } from "../routes/calls.js";
 import {
+  INSTANCE_ID,
   blocked,
   broadcastConversation,
   emitUser,
+  isUserOnlineAnywhere,
   requireMember,
   sessionOnline,
   setRealtime,
@@ -45,8 +47,13 @@ export function attachSockets(server) {
   });
   io.on("connection", async (socket) => {
     const userId = socket.data.auth.user.id;
+    const sessionId = socket.data.auth.session.id;
     await socket.join(`user:${userId}`);
-    await socket.join(`session:${socket.data.auth.session.id}`);
+    await socket.join(`session:${sessionId}`);
+    Session.updateOne(
+      { _id: sessionId },
+      { socketOnline: true, socketInstance: INSTANCE_ID, socketSeenAt: new Date() },
+    ).catch(() => {});
     const presence = async (online) => {
       const user = await User.findById(userId);
       if (!user || user.privacy.online === "nobody") return;
@@ -137,27 +144,40 @@ export function attachSockets(server) {
     const guard = setInterval(async () => {
       try {
         await authenticate(socket.handshake.auth.token);
+        Session.updateOne(
+          { _id: sessionId },
+          {
+            socketOnline: true,
+            socketInstance: INSTANCE_ID,
+            socketSeenAt: new Date(),
+          },
+        ).catch(() => {});
       } catch {
         socket.disconnect(true);
       }
     }, 15000);
     socket.on("disconnect", async () => {
       clearInterval(guard);
-      const sessionId = socket.data.auth.session.id;
+      if (!sessionOnline(sessionId)) {
+        await Session.updateOne(
+          { _id: sessionId, socketInstance: INSTANCE_ID },
+          { socketOnline: false },
+        ).catch(() => {});
+      }
       setTimeout(() => {
         if (!sessionOnline(sessionId))
           disconnectSessionCalls(userId, sessionId).catch(() => {});
       }, 25000).unref?.();
-      if (io.sockets.adapter.rooms.get(`user:${userId}`)?.size) return;
+      if (await isUserOnlineAnywhere(userId)) return;
       setTimeout(() => notifyCallUnreachable(userId).catch(() => {}), 750);
       await User.updateOne({ _id: userId }, { lastSeen: new Date() });
       await presence(false).catch(() => {});
-      setTimeout(() => {
-        if (!io.sockets.adapter.rooms.get(`user:${userId}`)?.size)
+      setTimeout(async () => {
+        if (!(await isUserOnlineAnywhere(userId)))
           disconnectCalls(userId, { ringingOnly: true }).catch(() => {});
       }, 12000).unref?.();
-      setTimeout(() => {
-        if (!io.sockets.adapter.rooms.get(`user:${userId}`)?.size)
+      setTimeout(async () => {
+        if (!(await isUserOnlineAnywhere(userId)))
           disconnectCalls(userId).catch(() => {});
       }, 30000).unref?.();
     });

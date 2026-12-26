@@ -15,6 +15,11 @@ import {
   LoaderCircle,
 } from "lucide-react";
 import { api, profile, theme, showError, toast } from "../store";
+import {
+  getCachedAvatarSync,
+  invalidateAvatar,
+  resolveAvatarUrl,
+} from "../avatarCache";
 
 function KitMark() {
   return (
@@ -202,21 +207,33 @@ export function Toast() {
   );
 }
 export function Avatar({ person, size = 44 }) {
-  const [url, setUrl] = useState("");
+  const avatarId = person?.avatar ? String(person.avatar) : "";
+  const [url, setUrl] = useState(() => getCachedAvatarSync(avatarId));
   useEffect(() => {
     let current = true;
-    if (person?.avatar)
-      api
-        .get(`/media/${person.avatar}`)
-        .then(({ data }) => {
-          if (current) setUrl(data.url);
-        })
-        .catch(() => {});
-    else setUrl("");
+    if (!avatarId) {
+      setUrl("");
+      return () => {
+        current = false;
+      };
+    }
+    const cached = getCachedAvatarSync(avatarId);
+    if (cached) {
+      setUrl(cached);
+      return () => {
+        current = false;
+      };
+    }
+    setUrl("");
+    resolveAvatarUrl(avatarId)
+      .then((nextUrl) => {
+        if (current && nextUrl) setUrl(nextUrl);
+      })
+      .catch(() => {});
     return () => {
       current = false;
     };
-  }, [person?.avatar]);
+  }, [avatarId]);
   const name = person?.name || "Conversation";
   return (
     <span
@@ -224,7 +241,22 @@ export function Avatar({ person, size = 44 }) {
       style={{ width: size, height: size, fontSize: size * 0.34 }}
     >
       {url ? (
-        <img src={url} alt="" />
+        <img
+          src={url}
+          alt=""
+          loading="eager"
+          decoding="async"
+          onError={() => {
+            if (!avatarId) return;
+            invalidateAvatar(avatarId);
+            setUrl("");
+            resolveAvatarUrl(avatarId, { force: true })
+              .then((fresh) => {
+                if (fresh) setUrl(fresh);
+              })
+              .catch(() => {});
+          }}
+        />
       ) : (
         name
           .trim()

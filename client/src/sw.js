@@ -17,6 +17,30 @@ if (assets.length) {
     event.respondWith(fetch(event.request).catch(() => new Response("<!doctype html><meta name='viewport' content='width=device-width'><title>Keep in Touch</title><h1>You're offline</h1><p>Reconnect to use Keep in Touch.</p>", { headers: { "Content-Type": "text/html; charset=utf-8" }, status: 503 })));
   });
 }
+self.addEventListener("fetch", (event) => {
+  try {
+    const url = new URL(event.request.url);
+    if (
+      event.request.method === "GET" &&
+      event.request.destination === "image" &&
+      (url.hostname === "api.cloudinary.com" ||
+        url.hostname === "res.cloudinary.com")
+    ) {
+      event.respondWith(
+        caches.open("kit-img-cache-v1").then(async (cache) => {
+          const cached = await cache.match(event.request);
+          if (cached) return cached;
+          const response = await fetch(event.request);
+          if (response && (response.ok || response.type === "opaque")) {
+            cache.put(event.request, response.clone()).catch(() => {});
+          }
+          return response;
+        }),
+      );
+      return;
+    }
+  } catch {}
+});
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });

@@ -11,11 +11,11 @@ import {
   emitOtherSessions,
   emitSession,
   emitUser,
+  isSessionOnlineAnywhere,
+  isUserOnlineAnywhere,
   notify,
   pushUser,
   requireMember,
-  sessionOnline,
-  userOnline,
   visibleUser,
 } from "../services/social.js";
 
@@ -72,11 +72,40 @@ async function buildParticipantProfiles(ids) {
   return ids.map((id) => byId.get(String(id))).filter(Boolean);
 }
 
+function resolveCallState(call) {
+  const callId = String(call._id || call.id);
+  const localState = participants.get(callId);
+  const members = new Map(
+    (call.memberSessions || []).map((m) => [String(m.user), String(m.session)]),
+  );
+  if (localState) {
+    for (const [uid, sid] of localState.members.entries()) {
+      if (!members.has(uid)) members.set(uid, sid);
+    }
+  }
+  const ringing = new Set([
+    ...(call.ringing || []).map(String),
+    ...(localState?.ringing || []),
+  ]);
+  const manualRings = new Set([
+    ...(call.manualRings || []).map(String),
+    ...(localState?.manualRings || []),
+  ]);
+  return {
+    caller: call.callerSession || localState?.caller || null,
+    recipient: call.recipientSession || localState?.recipient || null,
+    members,
+    ringing,
+    manualRings,
+    ringTimers: localState?.ringTimers || new Map(),
+  };
+}
+
 async function decorateCall(call, extra = {}) {
   const obj = typeof call.toObject === "function" ? call.toObject() : { ...call };
   const ids = allParticipantIds(call);
-  const state = participants.get(String(call._id || call.id));
-  const ringing = state ? [...state.ringing] : [];
+  const state = resolveCallState(call);
+  const ringing = [...state.ringing];
   const [participantProfiles, conv] = await Promise.all([
     buildParticipantProfiles(ids),
     call.group ? Conversation.findById(call.conversation).select("name").lean() : null,
@@ -137,16 +166,21 @@ async function scheduleUserRing(call, targetId, callerName, conversationId, { au
 
 export async function getActiveGroupCalls(conversationIds) {
   const result = new Map();
-  if (!conversationIds?.length || !participants.size) return result;
-  const activeCallIds = [...participants.keys()];
+  if (!conversationIds?.length) return result;
   const rows = await Call.find({
-    _id: { $in: activeCallIds },
     conversation: { $in: conversationIds },
     group: true,
     status: { $in: ["ringing", "answered"] },
   });
+  const now = Date.now();
   await Promise.all(
     rows.map(async (row) => {
+      if (
+        row.status === "ringing" &&
+        now - row.createdAt.getTime() > RING_MS + 10_000
+      ) {
+        return;
+      }
       const decorated = await decorateCall(row);
       result.set(String(row.conversation), decorated);
     }),
@@ -215,14 +249,22 @@ async function removeUserFromCall(callId, userId, reason = "completed") {
 
   const updated = await Call.findByIdAndUpdate(
     callId,
-    { $pull: { joined: key } },
+    {
+      $pull: {
+        joined: key,
+        ringing: key,
+        manualRings: key,
+        memberSessions: { user: key },
+      },
+    },
     { returnDocument: "after" },
   );
   if (!updated) return;
 
+  const resolved = resolveCallState(updated);
   const remainingJoined = (updated.joined || []).map(String);
-  const stillRinging = state ? [...state.ringing] : [];
-  const hasManualRing = stillRinging.some((pid) => state?.manualRings?.has(pid));
+  const stillRinging = [...resolved.ringing].filter((pid) => pid !== key);
+  const hasManualRing = stillRinging.some((pid) => resolved.manualRings.has(pid));
   const shouldKeepAlive =
     updated.group &&
     (remainingJoined.length >= 2 ||
@@ -261,9 +303,24 @@ async function removeUserFromCall(callId, userId, reason = "completed") {
   }
 }
 
+async function findUserActiveCall(userId) {
+  const localId = active.get(userId);
+  if (localId && localId !== "pending") {
+    const row = await Call.findOne({
+      _id: localId,
+      status: { $in: ["ringing", "answered"] },
+    });
+    if (row) return row;
+    active.delete(userId);
+  }
+  return Call.findOne({
+    status: { $in: ["ringing", "answered"] },
+    $or: [{ joined: userId }, { ringing: userId }],
+  }).sort({ _id: -1 });
+}
+
 async function clearIfStale(userId, { requesterId = null, requesterSessionId = null } = {}) {
   const id = active.get(userId);
-  if (!id) return;
   if (id === "pending") {
     const startedAt = pendingSince.get(userId) || 0;
     if (Date.now() - startedAt > 5000) {
@@ -272,30 +329,27 @@ async function clearIfStale(userId, { requesterId = null, requesterSessionId = n
     }
     return;
   }
-  const existing = await Call.findById(id);
-  const state = participants.get(id);
-  if (!existing || !["ringing", "answered"].includes(existing.status) || !state) {
-    clearTimeout(timeouts.get(id));
-    timeouts.delete(id);
-    clearAllRings(id);
-    participants.delete(id);
+  const existing = id
+    ? await Call.findById(id)
+    : await Call.findOne({
+        status: { $in: ["ringing", "answered"] },
+        $or: [{ joined: userId }, { ringing: userId }],
+      }).sort({ _id: -1 });
+  if (!existing || !["ringing", "answered"].includes(existing.status)) {
+    if (id) {
+      clearTimeout(timeouts.get(id));
+      timeouts.delete(id);
+      clearAllRings(id);
+      participants.delete(id);
+    }
     active.delete(userId);
     pendingSince.delete(userId);
-    if (existing) {
-      if (["ringing", "answered"].includes(existing.status)) {
-        await Call.updateOne(
-          { _id: existing.id, status: { $in: ["ringing", "answered"] } },
-          { status: existing.status === "answered" ? "completed" : "missed", endedAt: new Date() },
-        );
-      }
-      for (const participant of allParticipantIds(existing))
-        if (active.get(participant) === id) active.delete(participant);
-    }
     return;
   }
+  const state = resolveCallState(existing);
   if (existing.status === "ringing") {
     const callerDead =
-      !sessionOnline(state.caller) &&
+      !(await isSessionOnlineAnywhere(state.caller)) &&
       Date.now() - existing.createdAt.getTime() > 3500;
     const sameCallerRestarting =
       requesterId &&
@@ -315,11 +369,14 @@ async function clearIfStale(userId, { requesterId = null, requesterSessionId = n
     return;
   }
   if (existing.status === "answered") {
-    const anySessionLive = allParticipantIds(existing).some((pid) => {
-      const sid = state.members.get(pid);
-      return sid ? sessionOnline(sid) : state.ringing.has(pid) && userOnline(pid);
-    });
-    if (!anySessionLive) {
+    const checks = await Promise.all(
+      allParticipantIds(existing).map(async (pid) => {
+        const sid = state.members.get(pid);
+        if (sid) return isSessionOnlineAnywhere(sid);
+        return state.ringing.has(pid) && (await isUserOnlineAnywhere(pid));
+      }),
+    );
+    if (!checks.some(Boolean)) {
       await end(existing, "completed");
       return;
     }
@@ -329,7 +386,7 @@ async function clearIfStale(userId, { requesterId = null, requesterSessionId = n
       userId === requesterId &&
       Boolean(recordedSession) &&
       recordedSession !== requesterSessionId &&
-      !sessionOnline(recordedSession);
+      !(await isSessionOnlineAnywhere(recordedSession));
     if (ownSessionStale) {
       if (existing.group) {
         await removeUserFromCall(existing.id, userId, "completed");
@@ -456,7 +513,12 @@ export async function callStart(user, socket, input) {
       clearIfStale(user.id, { requesterId: user.id, requesterSessionId: callerSession }),
       clearIfStale(directRecipient, { requesterId: user.id, requesterSessionId: callerSession }),
     ]);
-    if (active.has(user.id) || active.has(directRecipient))
+    if (
+      active.has(user.id) ||
+      active.has(directRecipient) ||
+      (await findUserActiveCall(user.id)) ||
+      (await findUserActiveCall(directRecipient))
+    )
       fail(409, "User is busy");
     invitees = [directRecipient];
   } else {
@@ -476,13 +538,14 @@ export async function callStart(user, socket, input) {
       group: true,
       status: { $in: ["ringing", "answered"] },
     });
-    if (existingGroupCall && participants.has(existingGroupCall.id)) {
+    if (existingGroupCall) {
       fail(409, "A group call is already in progress. Tap Join instead.");
     }
-    if (active.has(user.id)) fail(409, "User is busy");
+    if (active.has(user.id) || (await findUserActiveCall(user.id)))
+      fail(409, "User is busy");
     for (const pid of candidateIds) {
       if (invitees.length >= MAX_CONFERENCE - 1) break;
-      if (active.has(pid)) continue;
+      if (active.has(pid) || (await findUserActiveCall(pid))) continue;
       if (await blocked(user.id, pid)) continue;
       invitees.push(pid);
     }
@@ -503,6 +566,10 @@ export async function callStart(user, socket, input) {
       ...(directRecipient ? { recipient: directRecipient } : {}),
       participants: lockIds,
       joined: [user.id],
+      ringing: invitees,
+      manualRings: [],
+      callerSession,
+      memberSessions: [{ user: user.id, session: callerSession }],
       group: isGroup,
       conversation: conversation.id,
       type: data.type,
@@ -548,9 +615,12 @@ export async function callStart(user, socket, input) {
     broadcastConversation(conversation.id, "conversation", conversation.id).catch(() => {});
   }
 
+  const reachChecks = await Promise.all(
+    invitees.map((pid) => isUserOnlineAnywhere(pid)),
+  );
   return {
     ...row,
-    recipientReachable: invitees.some((pid) => userOnline(pid)),
+    recipientReachable: reachChecks.some(Boolean),
   };
 }
 
@@ -602,12 +672,11 @@ export async function callEvent(user, socket, event, input) {
     fail(403, "Conversation unavailable");
   }
   const caller = String(call.caller) === user.id;
-  const sessions = participants.get(call.id);
-  if (!sessions) fail(409, "Call state unavailable");
+  const sessions = resolveCallState(call);
   const sessionId = socket.data.auth.session.id;
   const recordedSession = sessions.members.get(user.id);
   if (
-    (caller && sessions.caller !== sessionId) ||
+    (caller && sessions.caller && sessions.caller !== sessionId) ||
     (!caller && recordedSession && recordedSession !== sessionId)
   )
     fail(403, "Call is active on another device");
@@ -654,9 +723,12 @@ export async function callEvent(user, socket, event, input) {
       fail(409, "User is busy");
 
     active.set(targetId, call.id);
-    sessions.ringing.add(targetId);
-    sessions.manualRings ||= new Set();
-    sessions.manualRings.add(targetId);
+    if (participants.has(call.id)) {
+      const localState = participants.get(call.id);
+      localState.ringing.add(targetId);
+      localState.manualRings ||= new Set();
+      localState.manualRings.add(targetId);
+    }
     const currentParticipants = allParticipantIds(call);
     const updated = await Call.findByIdAndUpdate(
       call.id,
@@ -665,6 +737,8 @@ export async function callEvent(user, socket, event, input) {
         $addToSet: {
           participants: { $each: [...currentParticipants, targetId] },
           joined: { $each: currentlyJoined },
+          ringing: targetId,
+          manualRings: targetId,
         },
       },
       { returnDocument: "after" },
@@ -715,14 +789,29 @@ export async function callEvent(user, socket, event, input) {
     }
 
     clearUserRing(call.id, user.id);
-    sessions.ringing.delete(user.id);
-    sessions.manualRings?.delete(user.id);
+    if (participants.has(call.id)) {
+      const localState = participants.get(call.id);
+      localState.ringing.delete(user.id);
+      localState.manualRings?.delete(user.id);
+      if (!call.group) localState.recipient = sessionId;
+      localState.members.set(user.id, sessionId);
+    }
 
+    await Call.updateOne(
+      { _id: call.id },
+      { $pull: { memberSessions: { user: user.id } } },
+    );
     const accepted = await Call.findOneAndUpdate(
       { _id: call.id, status: { $in: ["ringing", "answered"] } },
       {
         ...(wasRinging ? { status: "answered", answeredAt: new Date() } : {}),
-        $addToSet: { joined: user.id, participants: user.id },
+        ...(!call.group ? { recipientSession: sessionId } : {}),
+        $pull: { ringing: user.id, manualRings: user.id },
+        $addToSet: {
+          joined: user.id,
+          participants: user.id,
+          memberSessions: { user: user.id, session: sessionId },
+        },
       },
       { returnDocument: "after" },
     );
@@ -730,6 +819,8 @@ export async function callEvent(user, socket, event, input) {
 
     if (!call.group) sessions.recipient = sessionId;
     sessions.members.set(user.id, sessionId);
+    sessions.ringing.delete(user.id);
+    sessions.manualRings?.delete(user.id);
 
     if (wasRinging) {
       clearTimeout(timeouts.get(call.id));
@@ -742,7 +833,8 @@ export async function callEvent(user, socket, event, input) {
         const entry = sessions.ringTimers.get(pendingId);
         if (entry && !entry.timeout) {
           entry.timeout = setTimeout(async () => {
-            if (participants.get(call.id)?.ringing?.has(pendingId)) {
+            const latest = await Call.findById(call.id).select("ringing status");
+            if (latest && (latest.ringing || []).map(String).includes(pendingId)) {
               await removeUserFromCall(call.id, pendingId, "missed").catch(() => {});
             }
           }, remainingRingMs);
@@ -855,18 +947,15 @@ export async function callEvent(user, socket, event, input) {
 }
 
 export async function disconnectSessionCalls(user, sessionId) {
-  const id = active.get(user);
-  if (!id || id === "pending") return;
-  const sessions = participants.get(id);
-  if (!sessions) {
+  const call = await findUserActiveCall(user);
+  if (!call || !["ringing", "answered"].includes(call.status)) {
     active.delete(user);
     return;
   }
+  const sessions = resolveCallState(call);
   const recordedSession = sessions.members.get(user);
   if (recordedSession !== sessionId && sessions.caller !== sessionId) return;
-  if (sessionOnline(sessionId)) return;
-  const call = await Call.findById(id);
-  if (!call || !["ringing", "answered"].includes(call.status)) return;
+  if (await isSessionOnlineAnywhere(sessionId)) return;
   if (call.status === "ringing" && String(call.caller) !== user) return;
   if (call.group) {
     await removeUserFromCall(
@@ -880,10 +969,11 @@ export async function disconnectSessionCalls(user, sessionId) {
 }
 
 export async function disconnectCalls(user, { ringingOnly = false } = {}) {
-  const id = active.get(user);
-  if (!id || id === "pending") return;
-  const call = await Call.findById(id);
-  if (!call || !["ringing", "answered"].includes(call.status)) return;
+  const call = await findUserActiveCall(user);
+  if (!call || !["ringing", "answered"].includes(call.status)) {
+    active.delete(user);
+    return;
+  }
   if (call.status === "ringing" && String(call.caller) !== user) return;
   if (ringingOnly && call.status === "answered") return;
   if (call.group) {
@@ -894,18 +984,10 @@ export async function disconnectCalls(user, { ringingOnly = false } = {}) {
 }
 
 export async function restoreIncomingCall(user, socket) {
-  const id = active.get(user);
-  if (!id || id === "pending" || !socket.connected) return;
-  const call = await Call.findOne({
-    _id: id,
-    $or: [
-      { caller: user },
-      { recipient: user },
-      { participants: user },
-    ],
-    status: { $in: ["ringing", "answered"] },
-  });
+  if (!socket.connected) return;
+  const call = await findUserActiveCall(user);
   if (!call || !socket.connected) return;
+  active.set(user, call.id);
   const isCaller = String(call.caller) === user;
   const otherId = isCaller
     ? call.recipient || call.participants?.find((pid) => String(pid) !== user)
@@ -916,28 +998,31 @@ export async function restoreIncomingCall(user, socket) {
   const peer = other
     ? { _id: other.id, name: other.name, avatar: other.avatar }
     : undefined;
-  const sessions = participants.get(call.id);
+  const sessions = resolveCallState(call);
   const sessionId = socket.data.auth.session.id;
   const decorated = await decorateCall(call, { peer });
 
-  if (call.status === "ringing" || sessions?.ringing?.has(user)) {
+  if (call.status === "ringing" || sessions.ringing.has(user)) {
     if (!isCaller) {
       socket.emit("call:incoming", { ...decorated, status: "ringing" });
-    } else if (sessions?.caller === sessionId) {
+    } else if (sessions.caller === sessionId) {
+      const reachChecks = await Promise.all(
+        allParticipantIds(call)
+          .filter((pid) => pid !== user)
+          .map((pid) => isUserOnlineAnywhere(pid)),
+      );
       socket.emit("call:restore", {
         ...decorated,
         direction: "outgoing",
-        recipientReachable: allParticipantIds(call)
-          .filter((pid) => pid !== user)
-          .some((pid) => userOnline(pid)),
+        recipientReachable: reachChecks.some(Boolean),
       });
     }
     return;
   }
 
-  const recorded = sessions?.members?.get(user);
+  const recorded = sessions.members.get(user);
   const activeOnThisDevice = isCaller
-    ? sessions?.caller === sessionId
+    ? sessions.caller === sessionId
     : !recorded || recorded === sessionId;
   if (activeOnThisDevice) {
     socket.emit("call:restore", {
@@ -951,15 +1036,11 @@ export async function restoreIncomingCall(user, socket) {
 }
 
 export async function notifyCallUnreachable(user) {
-  const id = active.get(user);
-  if (!id || id === "pending" || userOnline(user)) return;
-  const call = await Call.findOne({
-    _id: id,
-    $or: [{ recipient: user }, { participants: user }],
-    status: "ringing",
-  });
-  const sessions = call && participants.get(call.id);
-  if (sessions && !call.group && !userOnline(user))
+  if (await isUserOnlineAnywhere(user)) return;
+  const call = await findUserActiveCall(user);
+  if (!call || call.status !== "ringing") return;
+  const sessions = resolveCallState(call);
+  if (!call.group && sessions.caller)
     emitSession(sessions.caller, "call:availability", {
       id: call.id,
       reachable: false,

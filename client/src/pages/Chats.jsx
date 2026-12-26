@@ -38,6 +38,7 @@ import {
   store,
   toast,
 } from "../store";
+import { prefetchAvatars, resolveAvatarUrl } from "../avatarCache";
 import { ChatSidebar } from "../components/chat/ChatSidebar";
 import { MessageTimeline } from "../components/chat/MessageTimeline";
 import { MessageContextMenu } from "../components/chat/MessageBubble";
@@ -1361,13 +1362,30 @@ export function Chats({ groupsOnly = false }) {
       ? conversation.peer.availability
       : conversation?.description || "Group conversation";
 
+  useEffect(() => {
+    const ids = [];
+    if (user?.avatar) ids.push(user.avatar);
+    for (const row of listings.data || []) {
+      if (row.peer?.avatar) ids.push(row.peer.avatar);
+      if (row.avatar) ids.push(row.avatar);
+    }
+    for (const row of connections.data || []) {
+      if (row.user?.avatar) ids.push(row.user.avatar);
+    }
+    for (const row of groupMembers.data || []) {
+      if (row.user?.avatar) ids.push(row.user.avatar);
+    }
+    if (ids.length) prefetchAvatars(ids);
+  }, [user?.avatar, listings.data, connections.data, groupMembers.data]);
+
   async function openAvatarPreview(target) {
     if (!target) return;
     if (target.avatar) {
       try {
-        const data = await request("get", `/media/${target.avatar}`);
+        const url = await resolveAvatarUrl(target.avatar, { full: true });
+        if (!url) return;
         setLightboxImage({
-          url: data.url,
+          url,
           filename: target.name || "Profile photo",
           sender: target.name || "Profile photo",
           mediaId: target.avatar,

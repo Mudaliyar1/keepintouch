@@ -254,5 +254,6 @@ export function clearSession() {
   sessionStorage.removeItem("kit-invite");
   writeCachedPwaUser(null);
   writeCachedPwaRefresh(null);
+  window.dispatchEvent(new Event("kit-clear-avatar-cache"));
   store.dispatch(session(null));
 }

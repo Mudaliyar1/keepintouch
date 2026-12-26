@@ -178,12 +178,12 @@ mediaRouter.post(
       .json({ _id: media.id, filename, mime: media.mime, bytes: media.bytes });
   },
 );
-mediaRouter.get("/:id", async (req, res) => {
-  const media = await Media.findById(objectId.parse(req.params.id));
-  if (!media) fail(404, "Attachment unavailable");
-  let permitted = String(media.uploader) === req.user.id;
+const AVATAR_WINDOW_SEC = 86400;
+
+async function isMediaPermitted(userId, media) {
+  let permitted = String(media.uploader) === userId;
   if (media.conversation) {
-    const memberships = await Member.find({ user: req.user.id }).select(
+    const memberships = await Member.find({ user: userId }).select(
       "conversation clearedAt historyFrom",
     );
     const activeConvs = await Conversation.distinct("_id", {
@@ -209,28 +209,100 @@ mediaRouter.get("/:id", async (req, res) => {
           $or: visibleConvoFilters,
           media: media.id,
           deletedAt: null,
-          hiddenBy: { $ne: req.user.id },
+          hiddenBy: { $ne: userId },
         })
       : false;
     permitted =
       Boolean(referenced) ||
       (originalMembership && (permitted || media.category === "group-avatar"));
   } else if (media.category === "avatar") {
-    const user = await User.findOne({ avatar: media.id });
-    permitted ||= Boolean((await visibleUser(req.user.id, user))?.avatar);
+    const owner = await User.findOne({ avatar: media.id });
+    if (owner) {
+      if (String(owner.id) === userId) {
+        permitted = true;
+      } else {
+        const visible = await visibleUser(userId, owner);
+        if (visible?.avatar) {
+          permitted = true;
+        } else {
+          // Check if viewer shares a group with owner where owner's avatar isn't set to "nobody"
+          const sharedGroups = await Member.find({ user: userId }).distinct(
+            "conversation",
+          );
+          if (sharedGroups.length && owner.privacy?.avatar !== "nobody") {
+            const ownerInGroup = await Member.exists({
+              conversation: { $in: sharedGroups },
+              user: owner.id,
+            });
+            if (ownerInGroup) {
+              const visibleInGroup = await visibleUser(userId, owner, {
+                inSharedGroup: true,
+              });
+              permitted = Boolean(visibleInGroup?.avatar);
+            }
+          }
+        }
+      }
+    }
   }
-  if (!permitted) fail(403, "Attachment unavailable");
+  return permitted;
+}
+
+function buildSignedMediaUrl(media, { download = false } = {}) {
+  const isAvatar = ["avatar", "group-avatar"].includes(media.category);
+  const expiresAtSec =
+    isAvatar && !download
+      ? (Math.floor(Date.now() / (AVATAR_WINDOW_SEC * 1000)) + 2) *
+        AVATAR_WINDOW_SEC
+      : Math.floor(Date.now() / 1000) + 120;
   const url = cloudinary.utils.private_download_url(
     media.publicId,
     media.format || "",
     {
       resource_type: media.resourceType,
       type: media.deliveryType,
-      expires_at: Math.floor(Date.now() / 1000) + 120,
-      attachment: req.query.download === "true" || media.resourceType === "raw",
+      expires_at: expiresAtSec,
+      attachment: download || media.resourceType === "raw",
     },
   );
-  res.json({ url, filename: media.filename, mime: media.mime });
+  return { url, expiresAt: expiresAtSec * 1000 };
+}
+
+mediaRouter.post("/avatars", async (req, res) => {
+  const { ids } = z
+    .object({ ids: z.array(objectId).max(60) })
+    .parse(req.body);
+  const uniqueIds = [...new Set(ids)];
+  if (!uniqueIds.length) return res.json({ items: {} });
+  const docs = await Media.find({
+    _id: { $in: uniqueIds },
+    category: { $in: ["avatar", "group-avatar"] },
+  });
+  const items = {};
+  await Promise.all(
+    docs.map(async (media) => {
+      try {
+        if (await isMediaPermitted(req.user.id, media)) {
+          items[media.id] = buildSignedMediaUrl(media);
+        }
+      } catch {}
+    }),
+  );
+  res.set("Cache-Control", "private, max-age=3600");
+  res.json({ items });
+});
+
+mediaRouter.get("/:id", async (req, res) => {
+  const media = await Media.findById(objectId.parse(req.params.id));
+  if (!media) fail(404, "Attachment unavailable");
+  const permitted = await isMediaPermitted(req.user.id, media);
+  if (!permitted) fail(403, "Attachment unavailable");
+  const download = req.query.download === "true";
+  const { url, expiresAt } = buildSignedMediaUrl(media, { download });
+  if (["avatar", "group-avatar"].includes(media.category) && !download) {
+    res.set("Cache-Control", "private, max-age=3600");
+  }
+  res.json({ url, expiresAt, filename: media.filename, mime: media.mime });
 });
 export async function cleanupMedia() {
   const threshold = new Date(Date.now() - 86400000);
