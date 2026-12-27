@@ -63,7 +63,7 @@ export const User = model(
       calls: { type: Boolean, default: true },
       requests: { type: Boolean, default: true },
       sounds: { type: Boolean, default: true },
-      previews: { type: Boolean, default: false },
+      previews: { type: Boolean, default: true },
       ringtone: { type: String, enum: ["classic", "chime", "pulse", "silent"], default: "classic" },
       ringtoneVolume: { type: Number, min: 0, max: 100, default: 65 },
       callTones: { type: Boolean, default: true },

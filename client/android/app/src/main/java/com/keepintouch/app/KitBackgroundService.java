@@ -1,6 +1,7 @@
 package com.keepintouch.app;
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -535,6 +536,31 @@ public class KitBackgroundService extends Service {
             call.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             nm.createNotificationChannel(call);
         }
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
+            try {
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                Intent restart = new Intent(getApplicationContext(), BootReceiver.class);
+                restart.setAction("com.keepintouch.app.RESTART_BG");
+                PendingIntent pi = PendingIntent.getBroadcast(
+                    getApplicationContext(),
+                    4119,
+                    restart,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
+                if (am != null) {
+                    am.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        System.currentTimeMillis() + 3000L,
+                        pi
+                    );
+                }
+            } catch (Throwable ignored) {}
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override

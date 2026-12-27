@@ -54,6 +54,7 @@ public class ScreenShareService extends Service {
     private static volatile boolean pendingAudio = false;
     private static volatile FrameListener listener = null;
     private static volatile boolean serviceActive = false;
+    private static volatile ScreenShareService activeInstance = null;
 
     public static boolean isActive() {
         return serviceActive;
@@ -89,6 +90,17 @@ public class ScreenShareService extends Service {
     }
 
     public static void stopCapture(Context context) {
+        stopSync(context);
+    }
+
+    public static void stopSync(Context context) {
+        listener = null;
+        ScreenShareService inst = activeInstance;
+        if (inst != null) {
+            try {
+                inst.tearDown(false);
+            } catch (Throwable ignored) {}
+        }
         if (context == null) return;
         try {
             Intent stopIntent = new Intent(context, ScreenShareService.class);
@@ -104,6 +116,7 @@ public class ScreenShareService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        activeInstance = this;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             tearDown(true);
             stopSelf();
@@ -168,6 +181,7 @@ public class ScreenShareService extends Service {
 
     private void startProjection(int resultCode, Intent data, boolean shareAudio) {
         tearDown(false);
+        serviceActive = true;
 
         MediaProjectionManager manager =
             (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -387,7 +401,8 @@ public class ScreenShareService extends Service {
 
     @Override
     public void onDestroy() {
-        tearDown(true);
+        activeInstance = null;
+        tearDown(false);
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

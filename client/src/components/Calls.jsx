@@ -38,6 +38,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { Avatar } from "./common";
 import {
   emit,
+  isNativeAndroidApp,
   refresh,
   request,
   showError,
@@ -54,6 +55,8 @@ import {
 import { CallsContext } from "./callContext";
 const CALL_KEY = "kit-active-call";
 const CALL_MIN_KEY = "kit-call-minimized";
+const TRANSPARENT_POSTER =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 function readSavedCall() {
   try {
     const raw = sessionStorage.getItem(CALL_KEY);
@@ -140,7 +143,7 @@ function ParticipantTile({
     }
     const check = () => {
       const active = (stream.getVideoTracks?.() || []).some(
-        (t) => t.readyState === "live" && t.enabled,
+        (t) => t.readyState === "live" && t.enabled && !t.muted,
       );
       setHasVideo(active);
     };
@@ -209,10 +212,13 @@ function ParticipantTile({
         ref={attach}
         autoPlay
         playsInline
+        poster={TRANSPARENT_POSTER}
+        controls={false}
         muted={isSelf}
         data-kit-remote-media={!isSelf ? "true" : undefined}
         style={{
           opacity: hasVideo ? 1 : 0,
+          pointerEvents: "none",
           objectFit: isScreenSpotlight || isScreenShare ? "contain" : "cover",
         }}
       />
@@ -360,11 +366,11 @@ export function CallsProvider({ children }) {
         .catch(() => {});
     };
     enforceRoute();
-    const t1 = setTimeout(enforceRoute, 300);
-    const t2 = setTimeout(enforceRoute, 900);
+    const timers = [250, 700, 1500, 2800].map((ms) =>
+      setTimeout(enforceRoute, ms),
+    );
     return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
+      timers.forEach((tid) => clearTimeout(tid));
     };
   }, [call?._id, call?.status, call?.type, call?.otherDevice, stream, remoteStream, remoteTrackTick, minimized]);
   const remoteAudioRef = useRef(null);
@@ -731,17 +737,34 @@ export function CallsProvider({ children }) {
     setAudioRoute(routeKey);
     const isSpeaker = routeKey === "speaker";
     setSpeakerOn(isSpeaker);
+    const nativeApk = isNativeAndroidApp();
     window.Capacitor?.Plugins?.CallBridge?.setSpeaker?.({
       speaker: isSpeaker,
       route: routeKey,
     }).catch(() => {});
 
-    const outputs = await refreshAudioOutputs();
-    const targetId = resolveOutputDeviceId(
-      routeKey,
-      outputs.length ? outputs : audioOutputs,
-    );
-    await applyAudioOutput(targetId);
+    if (!nativeApk) {
+      const outputs = await refreshAudioOutputs();
+      const targetId = resolveOutputDeviceId(
+        routeKey,
+        outputs.length ? outputs : audioOutputs,
+      );
+      await applyAudioOutput(targetId);
+    } else {
+      const mediaEls = [
+        remoteAudioRef.current,
+        ...Object.values(remoteAudioRefs.current || {}),
+        remoteVideo.current,
+        pipAudioRef.current,
+        ...document.querySelectorAll("[data-kit-remote-media='true']"),
+      ].filter(Boolean);
+      for (const el of mediaEls) {
+        if (el.dataset?.kitKeepMuted === "true") continue;
+        el.muted = false;
+        el.volume = 1;
+        el.play?.().catch(() => {});
+      }
+    }
 
     if (routeKey === "speaker") {
       store.dispatch(toast("Speaker on"));
@@ -953,6 +976,7 @@ export function CallsProvider({ children }) {
         track.addEventListener?.("unmute", () => {
           syncConnectionReceivers(conn, targetPeerId);
         });
+        track.addEventListener?.("mute", bump);
         track.addEventListener?.("ended", bump);
       }
       activeTracks.push(track);
@@ -1159,10 +1183,13 @@ export function CallsProvider({ children }) {
     let frameHandle = null;
     let audioHandle = null;
     let stopHandle = null;
+    let keepAliveTimer = null;
+    let lastDrawnAt = Date.now();
     let pcmCtx = null;
     let keepOsc = null;
     let shareGain = null;
     let nextAudioAt = 0;
+    nativeScreenStoppedRef.current = false;
 
     if (withAudio && window.AudioContext) {
       try {
@@ -1251,6 +1278,7 @@ export function CallsProvider({ children }) {
             canvas.height = nextH;
           }
           ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+          lastDrawnAt = Date.now();
         }
       };
       if (canCreateBitmap) {
@@ -1287,6 +1315,10 @@ export function CallsProvider({ children }) {
     const cleanupBridge = async (notifySystem = true) => {
       if (!active) return;
       active = false;
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
       try {
         await frameHandle?.remove?.();
       } catch {}
@@ -1339,6 +1371,17 @@ export function CallsProvider({ children }) {
       await cleanupBridge(true);
       throw new Error("Screen capture stream is unavailable on this WebView");
     }
+
+    // Re-paint 1px corner cleanly every 350ms on static screens so WebView captureStream keeps pushing live WebRTC frames
+    ctx.fillStyle = "#0e0907";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    keepAliveTimer = setInterval(() => {
+      if (!active || drawing || Date.now() - lastDrawnAt < 320) return;
+      try {
+        ctx.fillStyle = "rgba(14, 9, 7, 0.02)";
+        ctx.fillRect(0, 0, 1, 1);
+      } catch {}
+    }, 350);
 
     const captured = canvas.captureStream(15);
     nativeScreenCleanupRef.current = () => cleanupBridge(true);
@@ -1894,6 +1937,7 @@ export function CallsProvider({ children }) {
     connection.ontrack = (event) => {
       const bump = () => setRemoteTrackTick((t) => t + 1);
       event.track?.addEventListener?.("unmute", bump);
+      event.track?.addEventListener?.("mute", bump);
       event.track?.addEventListener?.("ended", bump);
       const mergeStream = (prevStream) => {
         const incomingTracks =
@@ -3118,12 +3162,12 @@ export function CallsProvider({ children }) {
     const primaryVideo = Boolean(
       remoteStream
         ?.getVideoTracks?.()
-        .some((track) => track.readyState === "live" && track.enabled),
+        .some((track) => track.readyState === "live" && track.enabled && !track.muted),
     );
     const peerVideo = remotePeers.some((entry) =>
       entry.stream
         ?.getVideoTracks?.()
-        .some((track) => track.readyState === "live" && track.enabled),
+        .some((track) => track.readyState === "live" && track.enabled && !track.muted),
     );
     return primaryVideo || peerVideo;
   })();
@@ -4180,11 +4224,14 @@ export function CallsProvider({ children }) {
                   ref={attachRemoteVideo}
                   autoPlay
                   playsInline
+                  poster={TRANSPARENT_POSTER}
+                  controls={false}
                   muted
                   data-kit-keep-muted="true"
                   className={isRemoteVideoScreen ? "is-screen-share" : ""}
                   style={{
                     opacity: hasRemoteVideoTrack ? 1 : 0,
+                    pointerEvents: "none",
                     objectFit: isRemoteVideoScreen ? "contain" : "cover",
                   }}
                 />
@@ -4408,11 +4455,16 @@ export function CallsProvider({ children }) {
                       className={`vid-remote-video ${primaryIsScreen ? "is-screen-share" : ""} ${primaryMirror ? "is-mirrored" : ""}`}
                       autoPlay
                       playsInline
+                      poster={TRANSPARENT_POSTER}
+                      controls={false}
                       muted={isSelfPrimary}
                       data-kit-remote-media={
                         !isSelfPrimary ? "true" : undefined
                       }
-                      style={{ opacity: primaryHasVideo ? 1 : 0 }}
+                      style={{
+                        opacity: primaryHasVideo ? 1 : 0,
+                        pointerEvents: "none",
+                      }}
                     />
                     {!primaryHasVideo && (
                       <div className="vid-remote-fallback">
@@ -4426,6 +4478,11 @@ export function CallsProvider({ children }) {
                             size={118}
                           />
                         </span>
+                        <strong style={{ marginTop: 12, fontSize: "1.1rem", color: "#fff3d1", zIndex: 1 }}>
+                          {primaryShowsRemote
+                            ? call.peer?.name || "Your contact"
+                            : user?.name || "You"}
+                        </strong>
                         <span className="vid-fallback-label">
                           {primaryShowsRemote
                             ? "Camera is off"
@@ -4581,6 +4638,8 @@ export function CallsProvider({ children }) {
                     muted={!miniShowsRemote}
                     autoPlay
                     playsInline
+                    poster={TRANSPARENT_POSTER}
+                    controls={false}
                     data-kit-remote-media={miniShowsRemote ? "true" : undefined}
                     style={{
                       opacity: miniHasVideo ? 1 : 0,

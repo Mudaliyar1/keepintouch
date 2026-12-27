@@ -13,7 +13,8 @@ public class BootReceiver extends BroadcastReceiver {
         if (
             Intent.ACTION_BOOT_COMPLETED.equals(act) ||
             Intent.ACTION_MY_PACKAGE_REPLACED.equals(act) ||
-            "android.intent.action.QUICKBOOT_POWERON".equals(act)
+            "android.intent.action.QUICKBOOT_POWERON".equals(act) ||
+            "com.keepintouch.app.RESTART_BG".equals(act)
         ) {
             KitBackgroundService.ensureRunning(context);
         }

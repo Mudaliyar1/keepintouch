@@ -93,8 +93,7 @@ public class ScreenSharePlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
-        ScreenShareService.setListener(null);
-        ScreenShareService.stopCapture(getContext());
+        ScreenShareService.stopSync(getContext());
         JSObject ret = new JSObject();
         ret.put("stopped", true);
         call.resolve(ret);
@@ -102,8 +101,7 @@ public class ScreenSharePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        ScreenShareService.setListener(null);
-        ScreenShareService.stopCapture(getContext());
+        ScreenShareService.stopSync(getContext());
         super.handleOnDestroy();
     }
 }

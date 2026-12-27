@@ -10,7 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
@@ -51,6 +53,8 @@ public class CallBridgePlugin extends Plugin {
     private volatile boolean callAudioActive = false;
     private final Handler audioHandler = new Handler(Looper.getMainLooper());
     private Object commDeviceListener = null;
+    private Object voiceFocusRequest = null;
+    private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {};
     private final Runnable enforceAudioRunnable = () -> {
         if (callAudioActive) {
             setAudioRouteInternal(desiredRoute, AudioManager.MODE_IN_COMMUNICATION);
@@ -64,9 +68,15 @@ public class CallBridgePlugin extends Plugin {
         String status = call.getString("status", "answered");
         KitBackgroundService.dismissIncomingCall(getContext());
         CallService.startCallService(getContext(), peerName, callType, status);
+        if (!callAudioActive) {
+            desiredRoute = "video".equals(callType) ? "speaker" : "earpiece";
+        }
         callAudioActive = true;
+        requestVoiceCallFocus();
         setVolumeStreamVoiceCall(true);
         registerCommDeviceListener();
+        setAudioRouteInternal(desiredRoute, AudioManager.MODE_IN_COMMUNICATION);
+        scheduleAudioEnforce();
         call.resolve(new JSObject().put("active", true));
     }
 
@@ -74,8 +84,9 @@ public class CallBridgePlugin extends Plugin {
     public void stopCall(PluginCall call) {
         callAudioActive = false;
         desiredRoute = "earpiece";
-        audioHandler.removeCallbacks(enforceAudioRunnable);
+        audioHandler.removeCallbacksAndMessages(null);
         unregisterCommDeviceListener();
+        abandonVoiceCallFocus();
         setVolumeStreamVoiceCall(false);
         CallService.stopCallService(getContext());
         setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
@@ -106,12 +117,11 @@ public class CallBridgePlugin extends Plugin {
         String route = call.getString("route", speaker ? "speaker" : "earpiece");
         desiredRoute = route;
         callAudioActive = true;
+        requestVoiceCallFocus();
         setVolumeStreamVoiceCall(true);
         registerCommDeviceListener();
         setAudioRouteInternal(route, AudioManager.MODE_IN_COMMUNICATION);
-        audioHandler.removeCallbacks(enforceAudioRunnable);
-        audioHandler.postDelayed(enforceAudioRunnable, 250);
-        audioHandler.postDelayed(enforceAudioRunnable, 750);
+        scheduleAudioEnforce();
         call.resolve(new JSObject().put("speaker", "speaker".equals(route)).put("route", route));
     }
 
@@ -407,6 +417,56 @@ public class CallBridgePlugin extends Plugin {
         }
     }
 
+    private void scheduleAudioEnforce() {
+        audioHandler.removeCallbacksAndMessages(null);
+        audioHandler.postDelayed(enforceAudioRunnable, 200);
+        audioHandler.postDelayed(enforceAudioRunnable, 650);
+        audioHandler.postDelayed(enforceAudioRunnable, 1400);
+        audioHandler.postDelayed(enforceAudioRunnable, 2500);
+    }
+
+    private void requestVoiceCallFocus() {
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (voiceFocusRequest == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                    voiceFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(true)
+                        .setOnAudioFocusChangeListener(focusChangeListener)
+                        .build();
+                }
+                am.requestAudioFocus((AudioFocusRequest) voiceFocusRequest);
+            } else {
+                am.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN
+                );
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void abandonVoiceCallFocus() {
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && voiceFocusRequest != null) {
+                am.abandonAudioFocusRequest((AudioFocusRequest) voiceFocusRequest);
+            } else {
+                am.abandonAudioFocus(focusChangeListener);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            voiceFocusRequest = null;
+        }
+    }
+
     private void setAudioRouteInternal(String route, int mode) {
         try {
             AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
@@ -417,10 +477,11 @@ public class CallBridgePlugin extends Plugin {
             if (mode == AudioManager.MODE_NORMAL) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     am.clearCommunicationDevice();
+                } else {
+                    am.setBluetoothScoOn(false);
+                    am.stopBluetoothSco();
+                    am.setSpeakerphoneOn(false);
                 }
-                am.setBluetoothScoOn(false);
-                am.stopBluetoothSco();
-                am.setSpeakerphoneOn(false);
                 return;
             }
 
@@ -428,15 +489,9 @@ public class CallBridgePlugin extends Plugin {
             boolean wantsEarpiece = "earpiece".equals(route);
             boolean wantsBt = !wantsSpeaker && !wantsEarpiece;
 
-            if (!wantsBt) {
-                am.setBluetoothScoOn(false);
-                am.stopBluetoothSco();
-            }
-            if (!wantsSpeaker) {
-                am.setSpeakerphoneOn(false);
-            }
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // On Android 12+, never mix setSpeakerphoneOn() with setCommunicationDevice(),
+                // because setSpeakerphoneOn(false) cancels the selected communication device.
                 List<AudioDeviceInfo> devices = am.getAvailableCommunicationDevices();
                 AudioDeviceInfo chosen = null;
                 if (wantsSpeaker) {
@@ -456,14 +511,16 @@ public class CallBridgePlugin extends Plugin {
                 } else {
                     am.clearCommunicationDevice();
                 }
-            }
-
-            if (wantsBt) {
-                am.setSpeakerphoneOn(false);
-                am.startBluetoothSco();
-                am.setBluetoothScoOn(true);
             } else {
-                am.setSpeakerphoneOn(wantsSpeaker);
+                if (wantsBt) {
+                    am.setSpeakerphoneOn(false);
+                    am.startBluetoothSco();
+                    am.setBluetoothScoOn(true);
+                } else {
+                    am.setBluetoothScoOn(false);
+                    am.stopBluetoothSco();
+                    am.setSpeakerphoneOn(wantsSpeaker);
+                }
             }
         } catch (Exception ignored) {}
     }
@@ -478,11 +535,12 @@ public class CallBridgePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        audioHandler.removeCallbacks(enforceAudioRunnable);
+        audioHandler.removeCallbacksAndMessages(null);
         unregisterCommDeviceListener();
         if (!CallService.isCallActive()) {
             callAudioActive = false;
             desiredRoute = "earpiece";
+            abandonVoiceCallFocus();
             setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
         }
         super.handleOnDestroy();

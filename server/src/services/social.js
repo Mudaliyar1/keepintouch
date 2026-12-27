@@ -257,7 +257,7 @@ export async function notify(user, kind, title, link, body = "", extra = {}) {
     kind,
     title,
     link,
-    body: target.notifications.previews ? body : "",
+    body: target.notifications?.previews !== false ? body : "",
   });
   emitUser(user, "notification", notice);
   await pushUser(user, {
