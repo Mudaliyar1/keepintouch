@@ -275,8 +275,6 @@ public class KitBackgroundService extends Service {
                     conn.disconnect();
                     activeConn = null;
                 }
-            } catch (InterruptedException ie) {
-                if (stopped) break;
             } catch (Throwable ignored) {
                 try {
                     Thread.sleep(backoffMs);

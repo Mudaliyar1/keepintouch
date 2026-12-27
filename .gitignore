@@ -6,4 +6,6 @@ dist/
 *.log
 coverage/
 .npm-cache/
+*.keystore
+*.jks
 workflow.txt
