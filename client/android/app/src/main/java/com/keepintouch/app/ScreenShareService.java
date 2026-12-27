@@ -1,5 +1,6 @@
 package com.keepintouch.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -7,11 +8,16 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.projection.MediaProjection;
@@ -26,6 +32,7 @@ import android.view.WindowManager;
 import android.view.WindowMetrics;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
+import androidx.core.content.ContextCompat;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 
@@ -33,15 +40,18 @@ public class ScreenShareService extends Service {
 
     public interface FrameListener {
         void onFrame(String dataUrl, int width, int height);
+        void onAudio(String pcm16Base64, int sampleRate);
         void onStopped();
     }
 
     private static final String CHANNEL_ID = "kit_screen_share";
     private static final int NOTIF_ID = 4107;
     private static final String ACTION_STOP = "com.keepintouch.app.STOP_SCREEN_SHARE";
+    private static final int AUDIO_SAMPLE_RATE = 16000;
 
     private static volatile int pendingResultCode = Activity.RESULT_CANCELED;
     private static volatile Intent pendingData = null;
+    private static volatile boolean pendingAudio = false;
     private static volatile FrameListener listener = null;
 
     private MediaProjection mediaProjection;
@@ -49,13 +59,22 @@ public class ScreenShareService extends Service {
     private ImageReader imageReader;
     private HandlerThread captureThread;
     private Handler captureHandler;
+    private AudioRecord audioRecord;
+    private Thread audioThread;
+    private volatile boolean capturing = false;
     private int captureW = 720;
     private int captureH = 1280;
     private long lastFrameMs = 0L;
 
-    public static void setPendingProjection(int resultCode, Intent data, FrameListener frameListener) {
+    public static void setPendingProjection(
+        int resultCode,
+        Intent data,
+        boolean shareAudio,
+        FrameListener frameListener
+    ) {
         pendingResultCode = resultCode;
         pendingData = data;
+        pendingAudio = shareAudio;
         listener = frameListener;
     }
 
@@ -94,22 +113,31 @@ public class ScreenShareService extends Service {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build();
 
-        ServiceCompat.startForeground(
-            this,
-            NOTIF_ID,
-            notification,
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        try {
+            int fgsType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                : 0
-        );
+                : 0;
+            ServiceCompat.startForeground(this, NOTIF_ID, notification, fgsType);
+        } catch (Throwable e) {
+            notifyStopped();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         int code = pendingResultCode;
         Intent data = pendingData;
+        boolean shareAudio = pendingAudio;
         pendingResultCode = Activity.RESULT_CANCELED;
         pendingData = null;
+        pendingAudio = false;
 
         if (code == Activity.RESULT_OK && data != null) {
-            startProjection(code, data);
+            try {
+                startProjection(code, data, shareAudio);
+            } catch (Throwable e) {
+                tearDown(true);
+                stopSelf();
+            }
         } else if (mediaProjection == null) {
             tearDown(true);
             stopSelf();
@@ -118,6 +146,7 @@ public class ScreenShareService extends Service {
     }
 
     private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(
@@ -130,7 +159,7 @@ public class ScreenShareService extends Service {
         }
     }
 
-    private void startProjection(int resultCode, Intent data) {
+    private void startProjection(int resultCode, Intent data, boolean shareAudio) {
         tearDown(false);
 
         MediaProjectionManager manager =
@@ -148,6 +177,7 @@ public class ScreenShareService extends Service {
             return;
         }
 
+        capturing = true;
         captureThread = new HandlerThread("KitScreenCapture");
         captureThread.start();
         captureHandler = new Handler(captureThread.getLooper());
@@ -170,7 +200,7 @@ public class ScreenShareService extends Service {
         }
 
         int maxDim = Math.max(screenW, screenH);
-        float scale = maxDim > 960 ? (960f / maxDim) : 1f;
+        float scale = maxDim > 840 ? (840f / maxDim) : 1f;
         captureW = Math.max(2, (Math.round(screenW * scale) / 2) * 2);
         captureH = Math.max(2, (Math.round(screenH * scale) / 2) * 2);
 
@@ -184,40 +214,52 @@ public class ScreenShareService extends Service {
 
         imageReader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2);
         imageReader.setOnImageAvailableListener(reader -> {
+            Bitmap raw = null;
+            Bitmap cropped = null;
             try (Image image = reader.acquireLatestImage()) {
-                if (image == null) return;
+                if (image == null || !capturing) return;
                 long now = System.currentTimeMillis();
-                if (now - lastFrameMs < 75L) return;
+                if (now - lastFrameMs < 85L) return;
                 lastFrameMs = now;
+
+                int imgW = image.getWidth();
+                int imgH = image.getHeight();
+                if (imgW <= 0 || imgH <= 0) return;
 
                 Image.Plane[] planes = image.getPlanes();
                 if (planes == null || planes.length == 0) return;
                 ByteBuffer buffer = planes[0].getBuffer();
+                if (buffer == null) return;
                 int pixelStride = planes[0].getPixelStride();
                 int rowStride = planes[0].getRowStride();
-                int rowPadding = rowStride - pixelStride * captureW;
+                if (pixelStride <= 0 || rowStride <= 0) return;
 
-                Bitmap raw = Bitmap.createBitmap(
-                    captureW + (rowPadding / pixelStride),
-                    captureH,
-                    Bitmap.Config.ARGB_8888
-                );
+                int rowPadding = Math.max(0, rowStride - pixelStride * imgW);
+                int stridePixels = imgW + (rowPadding / pixelStride);
+                if (stridePixels <= 0) return;
+
+                raw = Bitmap.createBitmap(stridePixels, imgH, Bitmap.Config.ARGB_8888);
                 raw.copyPixelsFromBuffer(buffer);
-                Bitmap cropped = rowPadding > 0
-                    ? Bitmap.createBitmap(raw, 0, 0, captureW, captureH)
+                cropped = (stridePixels != imgW)
+                    ? Bitmap.createBitmap(raw, 0, 0, imgW, imgH)
                     : raw;
 
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
-                cropped.compress(Bitmap.CompressFormat.JPEG, 68, out);
-                if (cropped != raw) cropped.recycle();
-                raw.recycle();
-
+                cropped.compress(Bitmap.CompressFormat.JPEG, 62, out);
                 String b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
                 FrameListener l = listener;
                 if (l != null) {
-                    l.onFrame("data:image/jpeg;base64," + b64, captureW, captureH);
+                    l.onFrame("data:image/jpeg;base64," + b64, imgW, imgH);
                 }
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {
+            } finally {
+                if (cropped != null && cropped != raw && !cropped.isRecycled()) {
+                    cropped.recycle();
+                }
+                if (raw != null && !raw.isRecycled()) {
+                    raw.recycle();
+                }
+            }
         }, captureHandler);
 
         virtualDisplay = mediaProjection.createVirtualDisplay(
@@ -230,6 +272,73 @@ public class ScreenShareService extends Service {
             null,
             captureHandler
         );
+
+        if (shareAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startAudioCapture();
+        }
+    }
+
+    private void startAudioCapture() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mediaProjection == null) return;
+        if (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED
+        ) {
+            return;
+        }
+        try {
+            AudioPlaybackCaptureConfiguration config =
+                new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build();
+
+            int minBuf = AudioRecord.getMinBufferSize(
+                AUDIO_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            );
+            int bufSize = Math.max(minBuf * 2, AUDIO_SAMPLE_RATE / 5 * 2);
+            AudioRecord rec = new AudioRecord.Builder()
+                .setAudioFormat(
+                    new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(AUDIO_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufSize)
+                .setAudioPlaybackCaptureConfig(config)
+                .build();
+
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                rec.release();
+                return;
+            }
+            audioRecord = rec;
+            rec.startRecording();
+
+            audioThread = new Thread(() -> {
+                byte[] chunk = new byte[1280];
+                while (capturing && audioRecord == rec) {
+                    try {
+                        int read = rec.read(chunk, 0, chunk.length);
+                        if (read > 0) {
+                            String b64 = Base64.encodeToString(chunk, 0, read, Base64.NO_WRAP);
+                            FrameListener l = listener;
+                            if (l != null) l.onAudio(b64, AUDIO_SAMPLE_RATE);
+                        }
+                    } catch (Throwable ignored) {
+                        break;
+                    }
+                }
+            }, "KitScreenAudio");
+            audioThread.setDaemon(true);
+            audioThread.start();
+        } catch (Throwable ignored) {
+            audioRecord = null;
+        }
     }
 
     private void notifyStopped() {
@@ -238,20 +347,30 @@ public class ScreenShareService extends Service {
     }
 
     private void tearDown(boolean notify) {
+        capturing = false;
+        if (audioRecord != null) {
+            try { audioRecord.stop(); } catch (Throwable ignored) {}
+            try { audioRecord.release(); } catch (Throwable ignored) {}
+            audioRecord = null;
+        }
+        if (audioThread != null) {
+            audioThread.interrupt();
+            audioThread = null;
+        }
         if (virtualDisplay != null) {
-            try { virtualDisplay.release(); } catch (Exception ignored) {}
+            try { virtualDisplay.release(); } catch (Throwable ignored) {}
             virtualDisplay = null;
         }
         if (imageReader != null) {
-            try { imageReader.setOnImageAvailableListener(null, null); imageReader.close(); } catch (Exception ignored) {}
+            try { imageReader.setOnImageAvailableListener(null, null); imageReader.close(); } catch (Throwable ignored) {}
             imageReader = null;
         }
         if (mediaProjection != null) {
-            try { mediaProjection.stop(); } catch (Exception ignored) {}
+            try { mediaProjection.stop(); } catch (Throwable ignored) {}
             mediaProjection = null;
         }
         if (captureThread != null) {
-            try { captureThread.quitSafely(); } catch (Exception ignored) {}
+            try { captureThread.quitSafely(); } catch (Throwable ignored) {}
             captureThread = null;
             captureHandler = null;
         }

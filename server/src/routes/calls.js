@@ -465,6 +465,11 @@ callRouter.get("/", async (req, res) => {
   );
 });
 
+callRouter.get("/active", async (req, res) => {
+  const incoming = await findActiveIncomingCallForUser(req.user.id);
+  res.json(incoming);
+});
+
 callRouter.post("/:id/:action", async (req, res) => {
   const id = objectId.parse(req.params.id);
   const action = z.enum(["end", "reject"]).parse(req.params.action);

@@ -10,7 +10,7 @@ import {
   getPendingNativeUpdate,
 } from "./services/appUpdates";
 import "./updates.css";
-import { Busy, ThemeManager, Toast } from "./components/common";
+import { Busy, Modal, ThemeManager, Toast } from "./components/common";
 import {
   isConversationMutedById,
   syncExpiredMutes,
@@ -82,6 +82,23 @@ function Protected({ admin = false }) {
   if (admin && user.role !== "admin") return <Navigate to="/denied" replace />;
   return <Outlet />;
 }
+function PublicOnlyRoute() {
+  const { ready, user } = useSelector((state) => state);
+  const location = useLocation();
+  if (!ready) return <Busy />;
+  if (user) {
+    return (
+      <Navigate
+        to={user.role === "admin" ? "/admin" : "/app/chats"}
+        replace
+      />
+    );
+  }
+  if (isNativeAndroidApp() && location.pathname === "/") {
+    return <Navigate to="/login" replace />;
+  }
+  return <PublicLayout />;
+}
 function ServiceWorker() {
   const {
     needRefresh: [needRefresh],
@@ -90,8 +107,8 @@ function ServiceWorker() {
   const [online, setOnline] = useState(navigator.onLine);
   const [dismissed, setDismissed] = useState(false);
   const [updating, setUpdating] = useState(false);
-  const [updateError, setUpdateError] = useState(false);
-  const [nativeUpdateReady, setNativeUpdateReady] = useState(false);
+  const [updateError, setUpdateError] = useState("");
+  const [nativeUpdate, setNativeUpdate] = useState(() => getPendingNativeUpdate());
   const nativeApp = isNativeAndroidApp();
   const [pwa, setPwa] = useState(
     () =>
@@ -136,19 +153,34 @@ function ServiceWorker() {
   }, []);
   useEffect(() => {
     if (!nativeApp) return;
-    const onOtaReady = () => {
+    const syncNativeUpdates = () => {
       checkAppUpdate()
         .then((status) => {
-          if (status === "ready") {
+          const pending = getPendingNativeUpdate();
+          if (status === "ready" && pending) {
+            if (pending.kind === "ota" && !window.__kitCallOpen) {
+              applyAppUpdate().catch(() => {
+                setDismissed(false);
+                setNativeUpdate(pending);
+              });
+              return;
+            }
             setDismissed(false);
-            setNativeUpdateReady(true);
+            setNativeUpdate(pending);
           }
         })
         .catch(() => {});
     };
-    onOtaReady();
-    window.addEventListener("kit-ota-ready", onOtaReady);
-    return () => window.removeEventListener("kit-ota-ready", onOtaReady);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") syncNativeUpdates();
+    };
+    syncNativeUpdates();
+    window.addEventListener("kit-ota-ready", syncNativeUpdates);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("kit-ota-ready", syncNativeUpdates);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [nativeApp]);
   useEffect(() => {
     if (needRefresh) setDismissed(false);
@@ -156,19 +188,23 @@ function ServiceWorker() {
   async function update() {
     if (updating) return;
     setUpdating(true);
-    setUpdateError(false);
+    setUpdateError("");
     try {
-      if (!(await applyAppUpdate())) await updateServiceWorker(true);
-    } catch {
-      setUpdating(false);
-      setUpdateError(true);
-    } finally {
-      if (nativeApp && getPendingNativeUpdate()?.kind === "apk") {
-        setUpdating(false);
+      const result = await applyAppUpdate();
+      if (result === "needs-permission") {
+        setUpdateError(
+          "Allow 'Install unknown apps' in Android Settings, then tap Update now again.",
+        );
+        return;
       }
+      if (!result && !nativeApp) await updateServiceWorker(true);
+    } catch {
+      setUpdateError("The update could not finish. Please try again.");
+    } finally {
+      setUpdating(false);
     }
   }
-  const hasUpdate = nativeApp ? nativeUpdateReady : needRefresh;
+  const showNativePopup = nativeApp && Boolean(nativeUpdate) && !dismissed;
   return (
     <>
       {!online && (
@@ -176,9 +212,9 @@ function ServiceWorker() {
           You’re offline. Messaging and calling need an internet connection.
         </div>
       )}
-      {hasUpdate && !dismissed && (
+      {!nativeApp && needRefresh && !dismissed && (
         <div className="update-banner" role="status">
-          <span className="update-banner-copy"><strong>{updateError ? "Update could not finish" : "Update available"}</strong><small>{updateError ? "Please try again." : "A newer version of Kit is ready."}</small></span>
+          <span className="update-banner-copy"><strong>{updateError ? "Update could not finish" : "Update available"}</strong><small>{updateError || "A newer version of Kit is ready."}</small></span>
           <button
             type="button"
             className="update-banner-action"
@@ -196,6 +232,39 @@ function ServiceWorker() {
             <X size={15} />
           </button>
         </div>
+      )}
+      {showNativePopup && (
+        <Modal
+          title="New update available"
+          close={() => setDismissed(true)}
+        >
+          <div className="install-dialog-copy">
+            <p>
+              {nativeUpdate?.kind === "apk"
+                ? `A new version of Keep in Touch (v${nativeUpdate.version}) is available.`
+                : "A newer version of Keep in Touch is ready to apply."}
+            </p>
+            {updateError && <p className="kit-form-error">{updateError}</p>}
+            <div className="button-row">
+              <button
+                type="button"
+                className="cream-pill-btn"
+                disabled={updating}
+                onClick={update}
+              >
+                {updating ? "Updating…" : "Update now"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline kit-dark-outline"
+                disabled={updating}
+                onClick={() => setDismissed(true)}
+              >
+                Update later
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
     </>
   );
@@ -523,6 +592,9 @@ export default function App() {
         <Suspense fallback={<Busy />}>
           <Routes>
             <Route element={<PublicLayout />}>
+              <Route path="u/:username" element={<PublicProfile />} />
+            </Route>
+            <Route element={<PublicOnlyRoute />}>
               <Route index element={<Home />} />
               <Route path="features" element={<Features />} />
               <Route path="about" element={<About />} />
@@ -531,7 +603,6 @@ export default function App() {
               <Route path="contact" element={<Contact />} />
               <Route path="install" element={<Install />} />
               <Route path="status" element={<Status />} />
-              <Route path="u/:username" element={<PublicProfile />} />
               {["privacy", "terms", "guidelines", "cookies", "deletion"].map(
                 (slug) => (
                   <Route

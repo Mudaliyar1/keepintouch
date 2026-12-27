@@ -20,6 +20,10 @@ public final class KitAuthStore {
     private static final String KEY_NOTIFS_ENABLED = "bg_notifs_enabled";
     private static final String KEY_OTA_VERSION = "ota_version";
     private static final String KEY_BUNDLED_VER_CODE = "bundled_version_code";
+    private static final String KEY_PENDING_CALL_ACTION = "pending_call_action";
+    private static final String KEY_PENDING_CALL_ID = "pending_call_id";
+    private static final String KEY_PENDING_CALL_LINK = "pending_call_link";
+    private static final String KEY_PENDING_CALL_AT = "pending_call_at";
     public static final String DEFAULT_ORIGIN = "https://keepintouch-bpsn.onrender.com";
 
     private KitAuthStore() {}
@@ -51,6 +55,10 @@ public final class KitAuthStore {
             .remove(KEY_ACCESS)
             .remove(KEY_REFRESH)
             .remove(KEY_USER)
+            .remove(KEY_PENDING_CALL_ACTION)
+            .remove(KEY_PENDING_CALL_ID)
+            .remove(KEY_PENDING_CALL_LINK)
+            .remove(KEY_PENDING_CALL_AT)
             .apply();
     }
 
@@ -98,6 +106,49 @@ public final class KitAuthStore {
 
     public static void setBundledVersionCode(Context ctx, long versionCode) {
         prefs(ctx).edit().putLong(KEY_BUNDLED_VER_CODE, versionCode).apply();
+    }
+
+    public static synchronized void setPendingCallAction(
+        Context ctx,
+        String action,
+        String callId,
+        String link
+    ) {
+        if (action == null || action.isEmpty() || callId == null || callId.isEmpty()) return;
+        prefs(ctx)
+            .edit()
+            .putString(KEY_PENDING_CALL_ACTION, action)
+            .putString(KEY_PENDING_CALL_ID, callId)
+            .putString(KEY_PENDING_CALL_LINK, link != null ? link : "")
+            .putLong(KEY_PENDING_CALL_AT, System.currentTimeMillis())
+            .apply();
+    }
+
+    public static synchronized JSONObject consumePendingCallAction(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        String action = p.getString(KEY_PENDING_CALL_ACTION, "");
+        String callId = p.getString(KEY_PENDING_CALL_ID, "");
+        String link = p.getString(KEY_PENDING_CALL_LINK, "");
+        long at = p.getLong(KEY_PENDING_CALL_AT, 0L);
+        p.edit()
+            .remove(KEY_PENDING_CALL_ACTION)
+            .remove(KEY_PENDING_CALL_ID)
+            .remove(KEY_PENDING_CALL_LINK)
+            .remove(KEY_PENDING_CALL_AT)
+            .apply();
+        if (action.isEmpty() || callId.isEmpty() || System.currentTimeMillis() - at > 50_000L) {
+            return null;
+        }
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("action", action);
+            obj.put("callId", callId);
+            obj.put("link", link);
+            obj.put("at", at);
+        } catch (Exception ignored) {
+            return null;
+        }
+        return obj;
     }
 
     /**
@@ -154,6 +205,45 @@ public final class KitAuthStore {
             return -1;
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    public static void postWithAuth(Context ctx, String path, JSONObject payload) {
+        String token = getAccessToken(ctx);
+        if (token == null || token.isEmpty()) {
+            if (refreshTokenBlocking(ctx) == 200) token = getAccessToken(ctx);
+        }
+        if (token == null || token.isEmpty()) return;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(getOrigin(ctx) + path);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] bytes = (payload != null ? payload.toString() : "{}").getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+                int code = conn.getResponseCode();
+                if ((code == 401 || code == 403) && attempt == 0) {
+                    conn.disconnect();
+                    conn = null;
+                    if (refreshTokenBlocking(ctx) == 200) {
+                        token = getAccessToken(ctx);
+                        continue;
+                    }
+                }
+                break;
+            } catch (Throwable ignored) {
+                break;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
         }
     }
 }

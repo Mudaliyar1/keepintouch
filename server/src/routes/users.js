@@ -43,6 +43,10 @@ import {
   visibleUser,
 } from "../services/social.js";
 import { findActiveIncomingCallForUser } from "./calls.js";
+import {
+  markConversationDeliveredForUser,
+  syncPendingDeliveriesForUser,
+} from "./chat.js";
 import { consumeChallenge, issueChallenge } from "./auth.js";
 import { env } from "../config.js";
 
@@ -541,6 +545,7 @@ userRouter.get("/stream", async (req, res) => {
   }, 25_000);
   ping.unref?.();
   try {
+    await syncPendingDeliveriesForUser(req.user);
     const activeIncoming = await findActiveIncomingCallForUser(req.user.id);
     if (activeIncoming) {
       res.write(
@@ -552,6 +557,17 @@ userRouter.get("/stream", async (req, res) => {
     clearInterval(ping);
     unregister();
   });
+});
+
+userRouter.post("/delivered", async (req, res) => {
+  const data = z
+    .object({
+      conversationId: objectId.optional(),
+      messageId: objectId.optional(),
+    })
+    .parse(req.body || {});
+  await markConversationDeliveredForUser(req.user, data);
+  res.json({ success: true });
 });
 
 userRouter.get("/notifications", async (req, res) =>

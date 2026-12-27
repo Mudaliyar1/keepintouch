@@ -8,6 +8,7 @@ import android.app.PictureInPictureParams;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
@@ -31,6 +32,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
 
@@ -61,7 +63,7 @@ public class CallBridgePlugin extends Plugin {
     @PluginMethod
     public void stopCall(PluginCall call) {
         CallService.stopCallService(getContext());
-        setAudioSpeaker(false, AudioManager.MODE_NORMAL);
+        setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
         call.resolve(new JSObject().put("active", false));
     }
 
@@ -72,10 +74,23 @@ public class CallBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void consumePendingCallAction(PluginCall call) {
+        JSONObject pending = KitAuthStore.consumePendingCallAction(getContext());
+        JSObject ret = new JSObject();
+        if (pending != null) {
+            ret.put("action", pending.optString("action", ""));
+            ret.put("callId", pending.optString("callId", ""));
+            ret.put("link", pending.optString("link", ""));
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void setSpeaker(PluginCall call) {
         boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", false));
-        setAudioSpeaker(speaker, AudioManager.MODE_IN_COMMUNICATION);
-        call.resolve(new JSObject().put("speaker", speaker));
+        String route = call.getString("route", speaker ? "speaker" : "earpiece");
+        setAudioRouteInternal(route, AudioManager.MODE_IN_COMMUNICATION);
+        call.resolve(new JSObject().put("speaker", "speaker".equals(route)).put("route", route));
     }
 
     @PluginMethod
@@ -178,6 +193,22 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void downloadAndInstallApk(PluginCall call) {
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !getContext().getPackageManager().canRequestPackageInstalls()
+        ) {
+            try {
+                Intent permIntent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getContext().getPackageName())
+                );
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(permIntent);
+            } catch (Exception ignored) {}
+            call.resolve(new JSObject().put("started", false).put("needsInstallPermission", true));
+            return;
+        }
+
         String rawUrl = call.getString("url", "");
         String targetUrl = (rawUrl != null && rawUrl.startsWith("https://"))
             ? rawUrl
@@ -366,19 +397,71 @@ public class CallBridgePlugin extends Plugin {
         }
     }
 
-    private void setAudioSpeaker(boolean speaker, int mode) {
+    private void setAudioRouteInternal(String route, int mode) {
         try {
             AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
             am.setMode(mode);
-            am.setSpeakerphoneOn(speaker);
+            if (mode == AudioManager.MODE_NORMAL) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice();
+                }
+                am.setBluetoothScoOn(false);
+                am.stopBluetoothSco();
+                am.setSpeakerphoneOn(false);
+                return;
+            }
+
+            boolean wantsSpeaker = "speaker".equals(route);
+            boolean wantsEarpiece = "earpiece".equals(route);
+            boolean wantsBt = !wantsSpeaker && !wantsEarpiece;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                List<AudioDeviceInfo> devices = am.getAvailableCommunicationDevices();
+                AudioDeviceInfo chosen = null;
+                if (wantsSpeaker) {
+                    chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER);
+                } else if (wantsBt) {
+                    chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BLE_HEADSET);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADSET);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADPHONES);
+                } else {
+                    chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADSET);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADPHONES);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE);
+                }
+                if (chosen != null) {
+                    am.setCommunicationDevice(chosen);
+                } else {
+                    am.clearCommunicationDevice();
+                }
+            }
+
+            if (wantsBt) {
+                am.setSpeakerphoneOn(false);
+                am.startBluetoothSco();
+                am.setBluetoothScoOn(true);
+            } else {
+                am.setBluetoothScoOn(false);
+                am.stopBluetoothSco();
+                am.setSpeakerphoneOn(wantsSpeaker);
+            }
         } catch (Exception ignored) {}
+    }
+
+    private AudioDeviceInfo findDeviceByType(List<AudioDeviceInfo> devices, int targetType) {
+        if (devices == null) return null;
+        for (AudioDeviceInfo d : devices) {
+            if (d.getType() == targetType) return d;
+        }
+        return null;
     }
 
     @Override
     protected void handleOnDestroy() {
         CallService.stopCallService(getContext());
-        setAudioSpeaker(false, AudioManager.MODE_NORMAL);
+        setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
         super.handleOnDestroy();
     }
 }

@@ -335,6 +335,7 @@ export function CallsProvider({ children }) {
   }, []);
 
   useEffect(() => {
+    window.__kitCallOpen = Boolean(call && !call.otherDevice);
     window.__kitMinimizeActiveCall = () => {
       if (current.current && !minimized) {
         setMinimized(true);
@@ -343,9 +344,29 @@ export function CallsProvider({ children }) {
       return false;
     };
     return () => {
+      delete window.__kitCallOpen;
       delete window.__kitMinimizeActiveCall;
     };
-  }, [minimized]);
+  }, [call?._id, call?.otherDevice, minimized]);
+
+  useEffect(() => {
+    const bridge = window.Capacitor?.Plugins?.CallBridge;
+    if (!bridge || !call || call.otherDevice) return;
+    if (call.status !== "answered" && call.status !== "ringing") return;
+    const enforceRoute = () => {
+      const route = audioRouteRef.current || "earpiece";
+      bridge
+        .setSpeaker?.({ speaker: route === "speaker", route })
+        .catch(() => {});
+    };
+    enforceRoute();
+    const t1 = setTimeout(enforceRoute, 400);
+    const t2 = setTimeout(enforceRoute, 1200);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [call?._id, call?.status, call?.type, call?.otherDevice, stream]);
   const remoteAudioRef = useRef(null);
   const remoteAudioRefs = useRef({});
   const selectedOutputIdRef = useRef("");
@@ -355,8 +376,13 @@ export function CallsProvider({ children }) {
   const [speakerOn, setSpeakerOn] = useState(false);
   const [audioOutputs, setAudioOutputs] = useState([]);
   const [audioRoute, setAudioRoute] = useState("earpiece");
+  const audioRouteRef = useRef("earpiece");
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const audioMenuRef = useRef(null);
+  const [screenMenuOpen, setScreenMenuOpen] = useState(false);
+  const screenMenuRef = useRef(null);
+  const prevMicTrackRef = useRef(null);
+  const screenAudioCleanupRef = useRef(null);
   const [camera, setCamera] = useState(true);
   const [switchingMode, setSwitchingMode] = useState(false);
   const nativeScreenCleanupRef = useRef(null);
@@ -701,11 +727,13 @@ export function CallsProvider({ children }) {
 
   async function applyAudioRoute(routeKey, deviceLabel = "") {
     setAudioMenuOpen(false);
+    audioRouteRef.current = routeKey;
     setAudioRoute(routeKey);
     const isSpeaker = routeKey === "speaker";
     setSpeakerOn(isSpeaker);
     window.Capacitor?.Plugins?.CallBridge?.setSpeaker?.({
       speaker: isSpeaker,
+      route: routeKey,
     }).catch(() => {});
 
     const outputs = await refreshAudioOutputs();
@@ -879,8 +907,69 @@ export function CallsProvider({ children }) {
       setSwitchingMode(false);
     }
   }
+  async function replaceCallAudioTrack(nextTrack) {
+    const active = current.current;
+    const peerEntries = [...peersRef.current.entries()].filter(
+      ([key]) => !(active?.group && key === "__primary__"),
+    );
+    if (pc.current && !peerEntries.some(([, c]) => c === pc.current)) {
+      peerEntries.push([active?.group ? active.peer?._id || "" : "", pc.current]);
+    }
+    for (const [, conn] of peerEntries) {
+      if (!conn || conn.connectionState === "closed") continue;
+      try {
+        const audioSender = conn
+          .getSenders()
+          .find((s) => s.track?.kind === "audio");
+        if (audioSender && nextTrack) {
+          await audioSender.replaceTrack(nextTrack);
+        }
+      } catch {}
+    }
+  }
+
+  async function mixExtraAudioWithMic(extraAudioTrack) {
+    if (!extraAudioTrack || !window.AudioContext) return null;
+    const ctx = new AudioContext();
+    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    const dest = ctx.createMediaStreamDestination();
+
+    const micTrack =
+      prevMicTrackRef.current ||
+      local.current?.getAudioTracks().find((t) => t.readyState === "live") ||
+      null;
+    if (micTrack) {
+      prevMicTrackRef.current = micTrack;
+      const micSource = ctx.createMediaStreamSource(new MediaStream([micTrack]));
+      micSource.connect(dest);
+    }
+    const shareSource = ctx.createMediaStreamSource(
+      new MediaStream([extraAudioTrack]),
+    );
+    shareSource.connect(dest);
+
+    const mixedTrack = dest.stream.getAudioTracks()[0];
+    if (mixedTrack) {
+      await replaceCallAudioTrack(mixedTrack);
+    }
+    return async () => {
+      const origMic = prevMicTrackRef.current;
+      prevMicTrackRef.current = null;
+      if (origMic && origMic.readyState === "live") {
+        await replaceCallAudioTrack(origMic);
+      }
+      ctx.close().catch(() => {});
+    };
+  }
+
   async function stopScreenShare() {
     const active = current.current;
+    setScreenMenuOpen(false);
+    if (screenAudioCleanupRef.current) {
+      const cleanupAudio = screenAudioCleanupRef.current;
+      screenAudioCleanupRef.current = null;
+      await cleanupAudio().catch(() => {});
+    }
     if (nativeScreenCleanupRef.current) {
       const teardown = nativeScreenCleanupRef.current;
       nativeScreenCleanupRef.current = null;
@@ -975,7 +1064,7 @@ export function CallsProvider({ children }) {
     }
     store.dispatch(toast("Screen sharing stopped"));
   }
-  async function acquireNativeAndroidScreenStream() {
+  async function acquireNativeAndroidScreenStream(withAudio = false) {
     const plugin = window.Capacitor?.Plugins?.ScreenShare;
     if (!plugin) return null;
 
@@ -991,7 +1080,68 @@ export function CallsProvider({ children }) {
     let active = true;
     let drawing = false;
     let frameHandle = null;
+    let audioHandle = null;
     let stopHandle = null;
+    let pcmCtx = null;
+    let nextAudioAt = 0;
+
+    if (withAudio && window.AudioContext) {
+      try {
+        pcmCtx = new AudioContext({ sampleRate: 16000 });
+        if (pcmCtx.state === "suspended") await pcmCtx.resume().catch(() => {});
+        const dest = pcmCtx.createMediaStreamDestination();
+        const micTrack =
+          prevMicTrackRef.current ||
+          local.current?.getAudioTracks().find((t) => t.readyState === "live") ||
+          null;
+        if (micTrack) {
+          prevMicTrackRef.current = micTrack;
+          const micSource = pcmCtx.createMediaStreamSource(new MediaStream([micTrack]));
+          micSource.connect(dest);
+        }
+        const mixedTrack = dest.stream.getAudioTracks()[0];
+        if (mixedTrack) {
+          await replaceCallAudioTrack(mixedTrack);
+          screenAudioCleanupRef.current = async () => {
+            const origMic = prevMicTrackRef.current;
+            prevMicTrackRef.current = null;
+            if (origMic && origMic.readyState === "live") {
+              await replaceCallAudioTrack(origMic);
+            }
+          };
+        }
+        audioHandle = await plugin.addListener("screenAudio", (payload) => {
+          if (!active || !pcmCtx || !payload?.pcm16) return;
+          try {
+            const bin = atob(payload.pcm16);
+            const sampleCount = Math.floor(bin.length / 2);
+            if (!sampleCount) return;
+            const rate = Number(payload.sampleRate || 16000);
+            const buf = pcmCtx.createBuffer(1, sampleCount, rate);
+            const channel = buf.getChannelData(0);
+            for (let i = 0; i < sampleCount; i++) {
+              const lo = bin.charCodeAt(i * 2);
+              const hi = bin.charCodeAt(i * 2 + 1);
+              let sample = (hi << 8) | lo;
+              if (sample >= 0x8000) sample -= 0x10000;
+              channel[i] = sample / 32768;
+            }
+            const src = pcmCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(dest);
+            const now = pcmCtx.currentTime;
+            if (nextAudioAt < now || nextAudioAt - now > 0.4) {
+              nextAudioAt = now + 0.02;
+            }
+            src.start(nextAudioAt);
+            nextAudioAt += buf.duration;
+          } catch {}
+        });
+      } catch {
+        pcmCtx?.close().catch(() => {});
+        pcmCtx = null;
+      }
+    }
 
     const drawFrame = (dataUrl, w, h) => {
       if (!active || !dataUrl || drawing) return;
@@ -1022,10 +1172,18 @@ export function CallsProvider({ children }) {
         await frameHandle?.remove?.();
       } catch {}
       try {
+        await audioHandle?.remove?.();
+      } catch {}
+      try {
         await stopHandle?.remove?.();
       } catch {}
       frameHandle = null;
+      audioHandle = null;
       stopHandle = null;
+      if (pcmCtx) {
+        pcmCtx.close().catch(() => {});
+        pcmCtx = null;
+      }
       if (notifySystem) {
         try {
           await plugin.stop();
@@ -1048,7 +1206,7 @@ export function CallsProvider({ children }) {
     });
 
     try {
-      await plugin.start();
+      await plugin.start({ shareAudio: Boolean(withAudio) });
     } catch (err) {
       await cleanupBridge(false);
       throw err;
@@ -1064,7 +1222,8 @@ export function CallsProvider({ children }) {
     return captured;
   }
 
-  async function startScreenShare() {
+  async function startScreenShare(withAudio = false) {
+    setScreenMenuOpen(false);
     const active = current.current;
     if (!active || active.otherDevice) return;
     const hasNativeBridge = Boolean(
@@ -1087,12 +1246,12 @@ export function CallsProvider({ children }) {
     try {
       let display;
       if (hasNativeBridge) {
-        display = await acquireNativeAndroidScreenStream();
+        display = await acquireNativeAndroidScreenStream(withAudio);
       } else {
         try {
           display = await navigator.mediaDevices.getDisplayMedia({
             video: { cursor: "always" },
-            audio: false,
+            audio: Boolean(withAudio),
           });
         } catch (firstErr) {
           if (firstErr?.name === "NotAllowedError") throw firstErr;
@@ -1173,6 +1332,14 @@ export function CallsProvider({ children }) {
         }
       }
 
+      if (!hasNativeBridge && withAudio) {
+        const displayAudio = display.getAudioTracks()[0];
+        if (displayAudio) {
+          screenAudioCleanupRef.current = await mixExtraAudioWithMic(
+            displayAudio,
+          ).catch(() => null);
+        }
+      }
       track.onended = () => {
         stopScreenShare().catch(() => {});
       };
@@ -1185,7 +1352,7 @@ export function CallsProvider({ children }) {
       emit("call:media-state", { id: active._id, screen: true }).catch(
         () => {},
       );
-      store.dispatch(toast("Sharing your screen"));
+      store.dispatch(toast(withAudio ? "Sharing screen & audio" : "Sharing your screen"));
     } catch (err) {
       if (
         err?.name === "NotAllowedError" ||
@@ -1207,7 +1374,9 @@ export function CallsProvider({ children }) {
       await stopScreenShare();
       return;
     }
-    await startScreenShare();
+    setAudioMenuOpen(false);
+    setMoreOpen(false);
+    setScreenMenuOpen((open) => !open);
   }
   async function openAddSheet() {
     setMoreOpen(false);
@@ -1326,8 +1495,18 @@ export function CallsProvider({ children }) {
     releaseWakeLock();
     clearMediaSession();
     exitSystemPip();
+    window.Capacitor?.Plugins?.CallBridge?.dismissIncomingCall?.().catch(() => {});
     renegotiatingRef.current = false;
     lastRecoveryRef.current = 0;
+    if (screenAudioCleanupRef.current) {
+      screenAudioCleanupRef.current().catch(() => {});
+      screenAudioCleanupRef.current = null;
+    }
+    prevMicTrackRef.current = null;
+    if (nativeScreenCleanupRef.current) {
+      nativeScreenCleanupRef.current().catch(() => {});
+      nativeScreenCleanupRef.current = null;
+    }
     local.current?.getTracks().forEach((track) => track.stop());
     local.current = null;
     screenStreamRef.current?.getTracks().forEach((track) => {
@@ -1341,6 +1520,7 @@ export function CallsProvider({ children }) {
     screenTrackRef.current = null;
     prevCamTrackRef.current = null;
     setScreenSharing(false);
+    setScreenMenuOpen(false);
     setIsRemoteScreenSharing(false);
     setRemoteScreenIds(new Set());
     setSpotlightId(null);
@@ -1353,6 +1533,7 @@ export function CallsProvider({ children }) {
     setStream(null);
     setMuted(false);
     setSpeakerOn(false);
+    audioRouteRef.current = "earpiece";
     setAudioRoute("earpiece");
     selectedOutputIdRef.current = "";
     setSelectedOutputId("");
@@ -2419,34 +2600,74 @@ export function CallsProvider({ children }) {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [addOpen]);
+  useEffect(() => {
+    if (!screenMenuOpen) return;
+    const onDown = (event) => {
+      if (!screenMenuRef.current?.contains(event.target)) {
+        setScreenMenuOpen(false);
+      }
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") setScreenMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [screenMenuOpen]);
+
   acceptRef.current = accept;
   endRef.current = end;
 
   useEffect(() => {
-    const queueAction = (action, callId) => {
+    const queueAction = async (action, callId) => {
       if (!action || !callId) return;
       const cid = String(callId);
       const act = String(action).toLowerCase();
+      if (act === "decline" || act === "reject") {
+        await request("post", `/calls/${cid}/reject`).catch(() => {});
+        if (current.current?._id === cid) cleanup();
+        return;
+      }
       if (
         current.current?._id === cid &&
         current.current?.status === "ringing" &&
         current.current?.direction === "incoming"
       ) {
-        if (act === "answer" || act === "accept") {
-          acceptRef.current?.();
-        } else if (act === "decline" || act === "reject") {
-          endRef.current?.(true);
-        }
+        acceptRef.current?.();
         return;
       }
       pendingNotifActionRef.current = { action: act, callId: cid, at: Date.now() };
+      try {
+        await ensureSocket();
+        const activeCall = await request("get", "/calls/active").catch(() => null);
+        if (activeCall && String(activeCall._id) === cid && activeCall.status === "ringing") {
+          pendingNotifActionRef.current = null;
+          setMinimized(false);
+          update({ ...activeCall, status: "ringing", direction: "incoming" });
+          setTimeout(() => acceptRef.current?.(), 40);
+        }
+      } catch {}
     };
 
-    if (window.__kitPendingCallAction) {
-      const pending = window.__kitPendingCallAction;
-      delete window.__kitPendingCallAction;
-      queueAction(pending.action, pending.callId);
-    }
+    const pullNativePending = async () => {
+      if (window.__kitPendingCallAction) {
+        const pending = window.__kitPendingCallAction;
+        delete window.__kitPendingCallAction;
+        await queueAction(pending.action, pending.callId);
+      }
+      try {
+        const nativePending =
+          await window.Capacitor?.Plugins?.CallBridge?.consumePendingCallAction?.();
+        if (nativePending?.action && nativePending?.callId) {
+          await queueAction(nativePending.action, nativePending.callId);
+        }
+      } catch {}
+    };
+
+    pullNativePending();
 
     const params = new URLSearchParams(window.location.search);
     const urlAction = params.get("callAction");
@@ -2471,10 +2692,17 @@ export function CallsProvider({ children }) {
         queueAction(event.data.action, event.data.callId);
       }
     };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") pullNativePending();
+    };
     window.addEventListener("kit-call-action", onCallAction);
+    document.addEventListener("visibilitychange", onVisible);
+    socket.on("connect", pullNativePending);
     navigator.serviceWorker?.addEventListener?.("message", onSwMessage);
     return () => {
       window.removeEventListener("kit-call-action", onCallAction);
+      document.removeEventListener("visibilitychange", onVisible);
+      socket.off("connect", pullNativePending);
       navigator.serviceWorker?.removeEventListener?.("message", onSwMessage);
     };
   }, []);
@@ -3347,10 +3575,47 @@ export function CallsProvider({ children }) {
   const effectiveVideoControlsVisible =
     videoControlsVisible ||
     audioMenuOpen ||
+    screenMenuOpen ||
     addOpen ||
     screenSharing ||
     remotePeers.length >= 2 ||
     !primaryHasVideo;
+  const renderScreenPopover = () => (
+    <AnimatePresence>
+      {screenMenuOpen && !screenSharing && (
+        <motion.div
+          className="vc-audio-popover"
+          role="menu"
+          aria-label="Screen share options"
+          initial={{ opacity: 0, y: 8, scale: 0.94 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 6, scale: 0.94 }}
+          transition={{
+            type: "spring",
+            stiffness: 440,
+            damping: 30,
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => startScreenShare(false)}
+          >
+            <MonitorUp size={16} />
+            <span>Share screen only</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => startScreenShare(true)}
+          >
+            <Volume2 size={16} />
+            <span>Share screen + audio</span>
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
   const renderAudioPopover = () => (
     <AnimatePresence>
       {audioMenuOpen && (
@@ -4202,18 +4467,21 @@ export function CallsProvider({ children }) {
                     {muted ? <MicOff size={20} /> : <Mic size={20} />}
                   </motion.button>
 
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.92 }}
-                    className={`vid-ctrl-btn ${screenSharing ? "is-active-cream" : ""}`}
-                    onClick={toggleScreenShare}
-                    aria-label={
-                      screenSharing ? "Stop sharing screen" : "Share screen"
-                    }
-                    title={screenSharing ? "Stop sharing" : "Share screen"}
-                  >
-                    <MonitorUp size={20} />
-                  </motion.button>
+                  <div className="vc-audio-anchor" ref={screenMenuRef}>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.92 }}
+                      className={`vid-ctrl-btn ${screenSharing ? "is-active-cream" : ""}`}
+                      onClick={toggleScreenShare}
+                      aria-label={
+                        screenSharing ? "Stop sharing screen" : "Share screen"
+                      }
+                      title={screenSharing ? "Stop sharing" : "Share screen"}
+                    >
+                      <MonitorUp size={20} />
+                    </motion.button>
+                    {renderScreenPopover()}
+                  </div>
 
                   <motion.button
                     type="button"
@@ -4665,20 +4933,23 @@ export function CallsProvider({ children }) {
                         </>
                       ) : (
                         <>
-                          <motion.button
-                            type="button"
-                            whileTap={{ scale: 0.92 }}
-                            className={`vc-circle-btn ${screenSharing ? "is-active-cream" : ""}`}
-                            onClick={toggleScreenShare}
-                            disabled={call.status !== "answered"}
-                            aria-label={
-                              screenSharing
-                                ? "Stop screen sharing"
-                                : "Share screen"
-                            }
-                          >
-                            <MonitorUp size={21} />
-                          </motion.button>
+                          <div className="vc-audio-anchor" ref={screenMenuRef}>
+                            <motion.button
+                              type="button"
+                              whileTap={{ scale: 0.92 }}
+                              className={`vc-circle-btn ${screenSharing ? "is-active-cream" : ""}`}
+                              onClick={toggleScreenShare}
+                              disabled={call.status !== "answered"}
+                              aria-label={
+                                screenSharing
+                                  ? "Stop screen sharing"
+                                  : "Share screen"
+                              }
+                            >
+                              <MonitorUp size={21} />
+                            </motion.button>
+                            {renderScreenPopover()}
+                          </div>
                           <span>Share</span>
                         </>
                       )}

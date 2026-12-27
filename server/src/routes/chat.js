@@ -21,6 +21,7 @@ import {
   connected,
   directConversation,
   emitUser,
+  hasActiveUserStream,
   notify,
   requireMember,
   sharedGroup,
@@ -255,17 +256,30 @@ export async function sendMessage(user, input) {
     user: { $ne: user.id },
     muted: { $ne: true },
   });
-  Promise.allSettled(
-    members.map((member) =>
-      notify(
+  const streamDeliveredIds = [];
+  await Promise.allSettled(
+    members.map(async (member) => {
+      if (hasActiveUserStream(member.user)) {
+        streamDeliveredIds.push(member.user);
+      }
+      await notify(
         member.user,
         conversation.type === "group" ? "group" : "personal",
         `New message from ${user.name}`,
         `/app/chats/${conversation.id}`,
         data.text || "Attachment",
-      ),
-    ),
+      );
+    }),
   );
+  if (streamDeliveredIds.length) {
+    const streamUsers = await User.find({
+      _id: { $in: streamDeliveredIds },
+      status: "active",
+    });
+    await Promise.allSettled(
+      streamUsers.map((recipient) => recordReceipts(recipient, [message], false)),
+    );
+  }
   return {
     ...row,
     receipts: [],
@@ -320,6 +334,94 @@ async function recordReceipts(user, messages, read) {
   for (const row of rows)
     emitUser(senderByMessage.get(String(row.message)), "receipt", row);
 }
+export async function syncPendingDeliveriesForUser(user) {
+  const memberships = await Member.find({ user: user.id }).populate(
+    "conversation",
+    "restricted",
+  );
+  const conversations = memberships
+    .filter((member) => member.conversation && !member.conversation.restricted)
+    .map((member) => {
+      const since = sinceDate(member);
+      return {
+        conversation: member.conversation._id,
+        ...(since && { createdAt: { $gt: since } }),
+      };
+    });
+  if (!conversations.length) return;
+  const rows = await Message.aggregate([
+    {
+      $match: {
+        $or: conversations,
+        ...visibilityFilter(user._id),
+        sender: { $ne: user._id },
+        hiddenBy: { $ne: user._id },
+      },
+    },
+    { $sort: { _id: -1 } },
+    { $limit: 200 },
+    {
+      $lookup: {
+        from: Receipt.collection.name,
+        localField: "_id",
+        foreignField: "message",
+        pipeline: [
+          { $match: { user: user._id, deliveredAt: { $exists: true } } },
+          { $project: { _id: 1 } },
+        ],
+        as: "delivered",
+      },
+    },
+    { $match: { delivered: { $size: 0 } } },
+    { $project: { _id: 1, sender: 1, conversation: 1 } },
+  ]);
+  if (rows.length) await recordReceipts(user, rows, false);
+}
+
+export async function markConversationDeliveredForUser(
+  user,
+  { conversationId = null, messageId = null } = {},
+) {
+  if (messageId) {
+    await receipt(user, messageId, false);
+    return;
+  }
+  if (!conversationId) {
+    await syncPendingDeliveriesForUser(user);
+    return;
+  }
+  const { membership } = await requireMember(user.id, conversationId);
+  const since = sinceDate(membership);
+  const rows = await Message.aggregate([
+    {
+      $match: {
+        conversation: membership.conversation,
+        ...(since && { createdAt: { $gt: since } }),
+        ...visibilityFilter(user._id),
+        sender: { $ne: user._id },
+        hiddenBy: { $ne: user._id },
+      },
+    },
+    { $sort: { _id: -1 } },
+    { $limit: 100 },
+    {
+      $lookup: {
+        from: Receipt.collection.name,
+        localField: "_id",
+        foreignField: "message",
+        pipeline: [
+          { $match: { user: user._id, deliveredAt: { $exists: true } } },
+          { $project: { _id: 1 } },
+        ],
+        as: "delivered",
+      },
+    },
+    { $match: { delivered: { $size: 0 } } },
+    { $project: { _id: 1, sender: 1, conversation: 1 } },
+  ]);
+  if (rows.length) await recordReceipts(user, rows, false);
+}
+
 export async function syncPendingDeliveries(user, socket) {
   const memberships = await Member.find({ user: user.id }).populate(
     "conversation",

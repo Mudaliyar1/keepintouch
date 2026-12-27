@@ -96,7 +96,8 @@ export async function applyAppUpdate() {
     }
     if (pendingNativeUpdate?.kind === "apk") {
       const url = pendingNativeUpdate.url;
-      await bridge.downloadAndInstallApk?.({ url });
+      const res = await bridge.downloadAndInstallApk?.({ url });
+      if (res?.needsInstallPermission) return "needs-permission";
       return true;
     }
     const otaRes = await bridge.applyWebUpdate?.().catch(() => null);

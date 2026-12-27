@@ -57,6 +57,7 @@ import {
   applyAppUpdate,
   checkAppUpdate,
   getApkBuildLabel,
+  getPendingNativeUpdate,
 } from "../services/appUpdates";
 import { playCallTone, ringtones } from "../services/callAudio";
 import {
@@ -1211,7 +1212,11 @@ export function UserSettings() {
   const [tab, setTab] = useState(null);
   const [versionLabel, setVersionLabel] = useState(appVersion);
   const [updateStatus, setUpdateStatus] = useState("");
+  const [pendingUpdateInfo, setPendingUpdateInfo] = useState(() =>
+    getPendingNativeUpdate(),
+  );
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   useEffect(() => {
     getApkBuildLabel()
       .then((label) => {
@@ -1219,6 +1224,24 @@ export function UserSettings() {
       })
       .catch(() => {});
   }, []);
+  useEffect(() => {
+    if (tab !== "updates") return;
+    setCheckingUpdate(true);
+    checkAppUpdate()
+      .then((status) => {
+        const nextPending = getPendingNativeUpdate();
+        setPendingUpdateInfo(nextPending);
+        if (status === "ready") {
+          setUpdateStatus(
+            nextPending?.kind === "apk"
+              ? `New version available: v${nextPending.version}`
+              : "An update is ready to install.",
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => setCheckingUpdate(false));
+  }, [tab]);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [ringVolume, setRingVolume] = useState(
     user.notifications.ringtoneVolume ?? 65,
@@ -1537,18 +1560,25 @@ export function UserSettings() {
                   </div>
                   <div className="setting-row">
                     <div><strong>Check for updates</strong><p>Check for a newer version of Kit.</p></div>
-                    <button type="button" className="btn btn-outline" disabled={checkingUpdate}
+                    <button type="button" className="btn btn-outline kit-dark-outline" disabled={checkingUpdate || applyingUpdate}
                       onClick={async () => {
                         setCheckingUpdate(true);
                         setUpdateStatus("");
                         try {
                           const status = await checkAppUpdate();
-                          setUpdateStatus({
-                            ready: "An update is ready to install.",
-                            current: "No newer version was found.",
-                            unavailable: "Updates are unavailable in this browser session.",
-                            failed: "The update could not be prepared. Try again.",
-                          }[status]);
+                          const nextPending = getPendingNativeUpdate();
+                          setPendingUpdateInfo(nextPending);
+                          setUpdateStatus(
+                            status === "ready"
+                              ? nextPending?.kind === "apk"
+                                ? `New version available: v${nextPending.version}`
+                                : "An update is ready to install."
+                              : {
+                                  current: "You are on the latest version.",
+                                  unavailable: "Updates are unavailable in this browser session.",
+                                  failed: "The update could not be prepared. Try again.",
+                                }[status],
+                          );
                         } catch {
                           setUpdateStatus("Could not check for updates. Try again.");
                         } finally {
@@ -1558,13 +1588,36 @@ export function UserSettings() {
                       {checkingUpdate ? "Checking…" : "Check for updates"}
                     </button>
                   </div>
-                  {updateStatus && <p role="status" className="muted">{updateStatus}</p>}
-                  {updateStatus === "An update is ready to install." && (
-                    <button type="button" className="cream-pill-btn" onClick={async () => {
-                      try {
-                        if (!(await applyAppUpdate())) setUpdateStatus("No update is waiting.");
-                      } catch { setUpdateStatus("Could not apply the update. Try again."); }
-                    }}>Update now</button>
+                  {updateStatus && <p role="status" className="muted mt-2">{updateStatus}</p>}
+                  {(pendingUpdateInfo || updateStatus.startsWith("New version available") || updateStatus === "An update is ready to install.") && (
+                    <button
+                      type="button"
+                      className="cream-pill-btn mt-2"
+                      disabled={applyingUpdate}
+                      onClick={async () => {
+                        setApplyingUpdate(true);
+                        try {
+                          const res = await applyAppUpdate();
+                          if (res === "needs-permission") {
+                            setUpdateStatus(
+                              "Allow 'Install unknown apps' in Android Settings, then tap Update now again.",
+                            );
+                          } else if (!res) {
+                            setUpdateStatus("No update is waiting.");
+                          }
+                        } catch {
+                          setUpdateStatus("Could not apply the update. Try again.");
+                        } finally {
+                          setApplyingUpdate(false);
+                        }
+                      }}
+                    >
+                      {applyingUpdate
+                        ? "Updating…"
+                        : pendingUpdateInfo?.kind === "apk"
+                          ? `Update to v${pendingUpdateInfo.version}`
+                          : "Update now"}
+                    </button>
                   )}
                 </>
               )}

@@ -1426,6 +1426,44 @@ test(
       const refreshedPrimary = afterApkRefresh.data.find((s) => s.current);
       assert.equal(refreshedPrimary.apk, true);
       assert.equal(refreshedPrimary.primary, true);
+      sb.disconnect();
+      const offlineMsg = await event(sa, "message:send", {
+        conversation: id,
+        clientId: crypto.randomUUID(),
+        text: "Delivered via notification stream ack",
+      });
+      assert.ok(offlineMsg.data?._id);
+      const deliveredReceipt = new Promise((resolve) => {
+        const onReceipt = (row) => {
+          if (String(row?.message) === String(offlineMsg.data._id)) {
+            sa.off("receipt", onReceipt);
+            resolve(row);
+          }
+        };
+        sa.on("receipt", onReceipt);
+      });
+      assert.equal(
+        (
+          await req(
+            "post",
+            "/users/delivered",
+            { conversationId: id },
+            apkRefresh.data.accessToken,
+          )
+        ).status,
+        200,
+      );
+      const acked = await deliveredReceipt;
+      assert.equal(String(acked.message), String(offlineMsg.data._id));
+      assert.ok(acked.deliveredAt);
+      const activeCallRes = await req(
+        "get",
+        "/calls/active",
+        undefined,
+        apkRefresh.data.accessToken,
+      );
+      assert.equal(activeCallRes.status, 200);
+      assert.equal(activeCallRes.data, null);
       await req("post", "/auth/logout", {}, aToken);
       assert.equal(
         (await req("get", "/users/me", undefined, aToken)).status,

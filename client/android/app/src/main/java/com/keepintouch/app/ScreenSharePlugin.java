@@ -3,7 +3,8 @@ package com.keepintouch.app;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.media.projection.MediaProjectionManager;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
@@ -12,9 +13,12 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import android.media.projection.MediaProjectionManager;
 
 @CapacitorPlugin(name = "ScreenShare")
 public class ScreenSharePlugin extends Plugin {
+
+    private boolean pendingShareAudio = false;
 
     private final ScreenShareService.FrameListener frameListener =
         new ScreenShareService.FrameListener() {
@@ -28,6 +32,14 @@ public class ScreenSharePlugin extends Plugin {
             }
 
             @Override
+            public void onAudio(String pcm16Base64, int sampleRate) {
+                JSObject payload = new JSObject();
+                payload.put("pcm16", pcm16Base64);
+                payload.put("sampleRate", sampleRate);
+                notifyListeners("screenAudio", payload);
+            }
+
+            @Override
             public void onStopped() {
                 notifyListeners("screenStopped", new JSObject());
             }
@@ -37,11 +49,13 @@ public class ScreenSharePlugin extends Plugin {
     public void isSupported(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("supported", true);
+        ret.put("audioSupported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
         call.resolve(ret);
     }
 
     @PluginMethod
     public void start(PluginCall call) {
+        pendingShareAudio = Boolean.TRUE.equals(call.getBoolean("shareAudio", false));
         MediaProjectionManager manager =
             (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (manager == null) {
@@ -61,14 +75,20 @@ public class ScreenSharePlugin extends Plugin {
         ScreenShareService.setPendingProjection(
             result.getResultCode(),
             result.getData(),
+            pendingShareAudio,
             frameListener
         );
-        Intent serviceIntent = new Intent(getContext(), ScreenShareService.class);
-        ContextCompat.startForegroundService(getContext(), serviceIntent);
-
-        JSObject ret = new JSObject();
-        ret.put("started", true);
-        call.resolve(ret);
+        try {
+            Intent serviceIntent = new Intent(getContext(), ScreenShareService.class);
+            ContextCompat.startForegroundService(getContext(), serviceIntent);
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            ret.put("shareAudio", pendingShareAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
+            call.resolve(ret);
+        } catch (Throwable e) {
+            ScreenShareService.setListener(null);
+            call.reject("Could not start screen sharing service", "SERVICE_ERROR");
+        }
     }
 
     @PluginMethod

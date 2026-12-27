@@ -9,7 +9,12 @@ public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null) return;
-        if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
+        String act = intent.getAction();
+        if (
+            Intent.ACTION_BOOT_COMPLETED.equals(act) ||
+            Intent.ACTION_MY_PACKAGE_REPLACED.equals(act) ||
+            "android.intent.action.QUICKBOOT_POWERON".equals(act)
+        ) {
             KitBackgroundService.ensureRunning(context);
         }
     }

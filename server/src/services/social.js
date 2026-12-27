@@ -172,6 +172,9 @@ export function realtimeReady() {
 export function userOnline(user) {
   return Boolean(io?.sockets.adapter.rooms.get(`user:${user}`)?.size);
 }
+export function hasActiveUserStream(userId) {
+  return Boolean(sseStreams.get(String(userId))?.size);
+}
 export function sessionOnline(session) {
   return Boolean(session && io?.sockets.adapter.rooms.get(`session:${session}`)?.size);
 }

@@ -1,7 +1,9 @@
 package com.keepintouch.app;
 
 import android.Manifest;
+import android.app.KeyguardManager;
 import android.app.PictureInPictureParams;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -43,6 +45,11 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ScreenSharePlugin.class);
         registerPlugin(CallBridgePlugin.class);
         super.onCreate(savedInstanceState);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
 
         File activeOta = OtaManager.getActiveDirIfValid(this);
         if (activeOta != null && getBridge() != null) {
@@ -159,10 +166,8 @@ public class MainActivity extends BridgeActivity {
                 Insets bars = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
                 );
-                Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
-                int bottom = Math.max(bars.bottom, ime.bottom);
-                v.setPadding(bars.left, bars.top, bars.right, bottom);
-                return WindowInsetsCompat.CONSUMED;
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return windowInsets.inset(bars.left, bars.top, bars.right, bars.bottom);
             });
             ViewCompat.requestApplyInsets(contentView);
         }
@@ -176,6 +181,19 @@ public class MainActivity extends BridgeActivity {
         if (link != null) intent.removeExtra(EXTRA_KIT_LINK);
         if (callAction != null) intent.removeExtra(EXTRA_CALL_ACTION);
         if (callId != null) intent.removeExtra(EXTRA_CALL_ID);
+
+        if (callAction != null && !callAction.isEmpty() && callId != null && !callId.isEmpty()) {
+            KitBackgroundService.dismissIncomingCall(this);
+            KitAuthStore.setPendingCallAction(this, callAction, callId, link);
+            if ("answer".equalsIgnoreCase(callAction) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                    if (km != null && km.isKeyguardLocked()) {
+                        km.requestDismissKeyguard(this, null);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
 
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
         if (webView == null) return;

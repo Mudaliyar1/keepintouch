@@ -1,6 +1,7 @@
 package com.keepintouch.app;
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -13,9 +14,12 @@ import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import androidx.core.app.NotificationCompat;
@@ -47,6 +51,7 @@ public class KitBackgroundService extends Service {
     private volatile boolean stopped = false;
     private Thread workerThread;
     private volatile HttpURLConnection activeConn;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     public static void ensureRunning(Context ctx) {
         if (ctx == null) return;
@@ -103,6 +108,7 @@ public class KitBackgroundService extends Service {
             return START_NOT_STICKY;
         }
         ensureChannels();
+        registerNetworkWatcher();
 
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -124,8 +130,8 @@ public class KitBackgroundService extends Service {
             .build();
 
         try {
-            int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
                 : 0;
             ServiceCompat.startForeground(this, SYNC_NOTIF_ID, persistent, type);
         } catch (Throwable e) {
@@ -144,8 +150,50 @@ public class KitBackgroundService extends Service {
         return START_STICKY;
     }
 
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
+            try {
+                Intent restart = new Intent(this, KitServiceRestartReceiver.class);
+                PendingIntent pi = PendingIntent.getBroadcast(
+                    this,
+                    4119,
+                    restart,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                if (am != null) {
+                    am.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        SystemClock.elapsedRealtime() + 1200L,
+                        pi
+                    );
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void registerNetworkWatcher() {
+        if (networkCallback != null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    Thread t = workerThread;
+                    if (t != null && activeConn == null) {
+                        t.interrupt();
+                    }
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {}
+    }
+
     private void streamLoop() {
-        int backoffMs = 2000;
+        int backoffMs = 1500;
         while (!stopped && KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
             try {
                 String token = KitAuthStore.getAccessToken(this);
@@ -158,8 +206,12 @@ public class KitBackgroundService extends Service {
                     token = KitAuthStore.getAccessToken(this);
                 }
                 if (token == null || token.isEmpty()) {
-                    Thread.sleep(backoffMs);
-                    backoffMs = Math.min(30000, backoffMs * 2);
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException ie) {
+                        if (stopped) break;
+                    }
+                    backoffMs = Math.min(25000, backoffMs * 2);
                     continue;
                 }
 
@@ -187,12 +239,16 @@ public class KitBackgroundService extends Service {
                 if (code != 200) {
                     conn.disconnect();
                     activeConn = null;
-                    Thread.sleep(backoffMs);
-                    backoffMs = Math.min(30000, backoffMs * 2);
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException ie) {
+                        if (stopped) break;
+                    }
+                    backoffMs = Math.min(25000, backoffMs * 2);
                     continue;
                 }
 
-                backoffMs = 2000;
+                backoffMs = 1500;
                 try (
                     BufferedReader reader = new BufferedReader(
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
@@ -220,14 +276,14 @@ public class KitBackgroundService extends Service {
                     activeConn = null;
                 }
             } catch (InterruptedException ie) {
-                break;
+                if (stopped) break;
             } catch (Throwable ignored) {
                 try {
                     Thread.sleep(backoffMs);
                 } catch (InterruptedException ie) {
-                    break;
+                    if (stopped) break;
                 }
-                backoffMs = Math.min(30000, backoffMs * 2);
+                backoffMs = Math.min(25000, backoffMs * 2);
             }
         }
         running = false;
@@ -244,7 +300,11 @@ public class KitBackgroundService extends Service {
                 stopSelf();
                 return;
             }
-            if ("call:end".equals(eventName) || "call:accepted".equals(eventName) || "call:other-device".equals(eventName)) {
+            if (
+                "call:end".equals(eventName) ||
+                "call:accepted".equals(eventName) ||
+                "call:other-device".equals(eventName)
+            ) {
                 String endedId = data != null ? data.optString("_id", data.optString("id", "")) : "";
                 if (endedId.isEmpty() || endedId.equals(ringingCallId)) {
                     dismissIncomingCall(this);
@@ -258,8 +318,21 @@ public class KitBackgroundService extends Service {
                 return;
             }
             if ("notification".equals(eventName) && data != null) {
-                if (MainActivity.isAppForeground()) return;
                 String kind = data.optString("kind", "");
+                String link = data.optString("link", "/app/chats");
+                if ("personal".equals(kind) || "group".equals(kind)) {
+                    String convoId = extractChatId(link);
+                    if (!convoId.isEmpty()) {
+                        new Thread(() -> {
+                            try {
+                                JSONObject ack = new JSONObject();
+                                ack.put("conversationId", convoId);
+                                KitAuthStore.postWithAuth(this, "/api/users/delivered", ack);
+                            } catch (Throwable ignored) {}
+                        }, "KitAckDelivered").start();
+                    }
+                }
+                if (MainActivity.isAppForeground()) return;
                 if ("calls".equals(kind)) {
                     String title = data.optString("title", "");
                     if (title.toLowerCase().contains("missed")) {
@@ -273,7 +346,6 @@ public class KitBackgroundService extends Service {
                     }
                     return;
                 }
-                String link = data.optString("link", "/app/chats");
                 showMessageNotification(
                     data.optString("title", "Keep in Touch"),
                     data.optString("body", "New message"),
@@ -282,6 +354,19 @@ public class KitBackgroundService extends Service {
                 );
             }
         } catch (Throwable ignored) {}
+    }
+
+    private String extractChatId(String link) {
+        if (link == null) return "";
+        String prefix = "/app/chats/";
+        int idx = link.indexOf(prefix);
+        if (idx < 0) return "";
+        String rest = link.substring(idx + prefix.length());
+        int end = rest.indexOf('?');
+        if (end >= 0) rest = rest.substring(0, end);
+        int slash = rest.indexOf('/');
+        if (slash >= 0) rest = rest.substring(0, slash);
+        return rest.trim();
     }
 
     private boolean canPostNotifications() {
@@ -322,7 +407,7 @@ public class KitBackgroundService extends Service {
     private void showIncomingCallNotification(JSONObject call) {
         if (!canPostNotifications()) return;
         ensureChannels();
-        String callId = call.optString("_id", "");
+        String callId = call.optString("_id", call.optString("id", ""));
         if (callId.isEmpty()) return;
         ringingCallId = callId;
         String callType = call.optString("type", "voice");
@@ -336,7 +421,11 @@ public class KitBackgroundService extends Service {
         String link = convoId.isEmpty() ? "/app/calls" : "/app/chats/" + convoId;
 
         Intent openIntent = new Intent(this, MainActivity.class);
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        openIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK |
+            Intent.FLAG_ACTIVITY_SINGLE_TOP |
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        );
         openIntent.putExtra(MainActivity.EXTRA_KIT_LINK, link);
         PendingIntent fullScreenPi = PendingIntent.getActivity(
             this,
@@ -345,11 +434,17 @@ public class KitBackgroundService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        Intent answerIntent = new Intent(this, CallActionReceiver.class);
-        answerIntent.setAction(CallActionReceiver.ACTION_ANSWER);
-        answerIntent.putExtra(CallActionReceiver.EXTRA_CALL_ID, callId);
-        answerIntent.putExtra(CallActionReceiver.EXTRA_LINK, link);
-        PendingIntent answerPi = PendingIntent.getBroadcast(
+        // Answer action uses direct Activity PendingIntent (required on Android 12+ to avoid trampoline block)
+        Intent answerIntent = new Intent(this, MainActivity.class);
+        answerIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK |
+            Intent.FLAG_ACTIVITY_SINGLE_TOP |
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        );
+        answerIntent.putExtra(MainActivity.EXTRA_KIT_LINK, link);
+        answerIntent.putExtra(MainActivity.EXTRA_CALL_ACTION, "answer");
+        answerIntent.putExtra(MainActivity.EXTRA_CALL_ID, callId);
+        PendingIntent answerPi = PendingIntent.getActivity(
             this,
             4112,
             answerIntent,
@@ -359,6 +454,7 @@ public class KitBackgroundService extends Service {
         Intent declineIntent = new Intent(this, CallActionReceiver.class);
         declineIntent.setAction(CallActionReceiver.ACTION_DECLINE);
         declineIntent.putExtra(CallActionReceiver.EXTRA_CALL_ID, callId);
+        declineIntent.putExtra(CallActionReceiver.EXTRA_LINK, link);
         PendingIntent declinePi = PendingIntent.getBroadcast(
             this,
             4113,
@@ -466,6 +562,13 @@ public class KitBackgroundService extends Service {
         stopped = true;
         running = false;
         dismissIncomingCall(this);
+        if (networkCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            } catch (Throwable ignored) {}
+            networkCallback = null;
+        }
         if (activeConn != null) {
             try {
                 activeConn.disconnect();
