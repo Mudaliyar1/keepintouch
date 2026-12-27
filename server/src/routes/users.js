@@ -418,6 +418,38 @@ userRouter.delete("/blocks/:id", async (req, res) => {
   emitUser(target, "conversation", null);
   res.json({ success: true });
 });
+function isLocalOrigin(raw = "") {
+  try {
+    const { hostname } = new URL(raw);
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === "[::1]"
+    );
+  } catch {
+    return true;
+  }
+}
+
+function resolveInvitationOrigin(req) {
+  const reqOrigin = req.get("origin") || "";
+  if (reqOrigin && !isLocalOrigin(reqOrigin)) {
+    return reqOrigin.replace(/\/+$/, "");
+  }
+  const forwardedHost = (req.get("x-forwarded-host") || req.get("host") || "")
+    .split(",")[0]
+    .trim();
+  if (forwardedHost) {
+    const proto = (req.get("x-forwarded-proto") || req.protocol || "https")
+      .split(",")[0]
+      .trim();
+    const hostUrl = `${proto}://${forwardedHost}`;
+    if (!isLocalOrigin(hostUrl)) return hostUrl.replace(/\/+$/, "");
+  }
+  return String(env.CLIENT_URL || "").replace(/\/+$/, "");
+}
+
 userRouter.post("/invitations", async (req, res) => {
   if ((await Setting.findOne({ key: "invitation" }))?.value === false)
     fail(503, "Invitations are currently unavailable");
@@ -430,7 +462,7 @@ userRouter.post("/invitations", async (req, res) => {
     digest: hash(value),
     expiresAt: new Date(Date.now() + 7 * 86400000),
   });
-  res.json({ url: `${env.CLIENT_URL}/invite/${value}` });
+  res.json({ url: `${resolveInvitationOrigin(req)}/invite/${value}` });
 });
 userRouter.delete("/invitations", async (req, res) => {
   await Invitation.deleteMany({ owner: req.user.id });

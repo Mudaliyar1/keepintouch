@@ -7,6 +7,11 @@ import { clearUserCache } from "./services/localCache";
 const PWA_USER_KEY = "kit-pwa-user";
 const PWA_REFRESH_KEY = "kit-pwa-refresh";
 const SERVER_ORIGIN_KEY = "kit-server-origin";
+const DISCOVERY_CONFIG_URL =
+  import.meta.env.VITE_CONFIG_URL ||
+  "https://raw.githubusercontent.com/Mudaliyar1/keepintouch/main/server-config.json";
+let discoveryPromise = null;
+let lastDiscoveryAt = 0;
 
 export function isNativeAndroidApp() {
   if (typeof window === "undefined") return false;
@@ -98,6 +103,41 @@ function syncNativeAuthStore(accessToken, refreshToken, userObj, explicitOrigin)
   } catch {}
 }
 
+export async function discoverServerOrigin(force = false) {
+  if (!isNativeAndroidApp()) return getApiOrigin();
+  const current = getApiOrigin();
+  if (!force && current && Date.now() - lastDiscoveryAt < 5 * 60_000) {
+    return current;
+  }
+  if (discoveryPromise) return discoveryPromise;
+  discoveryPromise = (async () => {
+    try {
+      const sep = DISCOVERY_CONFIG_URL.includes("?") ? "&" : "?";
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${DISCOVERY_CONFIG_URL}${sep}t=${Date.now()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+      if (res.ok) {
+        const json = await res.json();
+        const remoteOrigin = normalizeOrigin(json?.origin || "");
+        if (remoteOrigin) {
+          lastDiscoveryAt = Date.now();
+          if (remoteOrigin !== getApiOrigin()) {
+            applyRuntimeServerOrigin(remoteOrigin, true);
+          }
+          return remoteOrigin;
+        }
+      }
+    } catch {}
+    return getApiOrigin();
+  })().finally(() => {
+    discoveryPromise = null;
+  });
+  return discoveryPromise;
+}
+
 export async function restoreNativeAuthIfNeeded() {
   if (!isNativeAndroidApp()) return false;
   try {
@@ -108,6 +148,11 @@ export async function restoreNativeAuthIfNeeded() {
       if (normalized && !localStorage.getItem(SERVER_ORIGIN_KEY)) {
         applyRuntimeServerOrigin(normalized, false);
       }
+    }
+    if (!getApiOrigin()) {
+      await discoverServerOrigin(true);
+    } else {
+      discoverServerOrigin(false).catch(() => {});
     }
     if (!saved?.refreshToken) return false;
     let parsedUser = null;
@@ -275,6 +320,52 @@ export function setServerOrigin(nextOrigin) {
   return applyRuntimeServerOrigin(nextOrigin, true);
 }
 
+function isLocalOrigin(raw = "") {
+  try {
+    const { hostname } = new URL(raw);
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === "[::1]"
+    );
+  } catch {
+    return true;
+  }
+}
+
+export function getShareOrigin() {
+  const configured = getApiOrigin();
+  if (configured && !isLocalOrigin(configured)) return configured;
+  if (typeof window !== "undefined") {
+    const loc = window.location.origin;
+    if (loc && !isLocalOrigin(loc)) return loc;
+    return configured || loc;
+  }
+  return configured;
+}
+
+export function buildShareUrl(path = "") {
+  const base = (getShareOrigin() || "").replace(/\/+$/, "");
+  const cleanPath = String(path || "").startsWith("/") ? path : `/${path}`;
+  return `${base}${cleanPath}`;
+}
+
+export function normalizeShareUrl(rawUrl = "") {
+  try {
+    const parsed = new URL(rawUrl);
+    if (isLocalOrigin(parsed.origin)) {
+      const targetBase = getShareOrigin();
+      if (targetBase && !isLocalOrigin(targetBase)) {
+        return `${targetBase.replace(/\/+$/, "")}${parsed.pathname}${parsed.search}${parsed.hash}`;
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 let refreshPromise;
 let lastRefreshed = 0;
 export const lastRefreshAt = () => lastRefreshed;
@@ -316,7 +407,11 @@ export async function refresh() {
   return refreshPromise;
 }
 
-api.interceptors.request.use((config) => {
+api.interceptors.request.use(async (config) => {
+  if (isNativeAndroidApp() && !getApiOrigin()) {
+    const discovered = await discoverServerOrigin(true);
+    if (discovered) config.baseURL = `${discovered}/api`;
+  }
   if (config.method === "get" && !config.timeout) config.timeout = 20000;
   const value = store.getState().token;
   if (value) config.headers.Authorization = `Bearer ${value}`;
@@ -326,6 +421,21 @@ api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const config = error.config;
+    if (
+      isNativeAndroidApp() &&
+      config &&
+      !config._rediscovered &&
+      navigator.onLine &&
+      (!error.response || [404, 502, 503, 504].includes(error.response?.status))
+    ) {
+      config._rediscovered = true;
+      const before = getApiOrigin();
+      const after = await discoverServerOrigin(true);
+      if (after && after !== before) {
+        config.baseURL = `${after}/api`;
+        return api(config);
+      }
+    }
     if (
       config &&
       navigator.onLine &&

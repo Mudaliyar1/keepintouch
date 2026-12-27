@@ -68,12 +68,12 @@ import {
   syncPushSubscription,
 } from "../services/push";
 import {
+  buildShareUrl,
   clearSession,
-  getApiOrigin,
   isNativeAndroidApp,
+  normalizeShareUrl,
   profile,
   request,
-  setServerOrigin,
   showError,
   socket,
   store,
@@ -357,7 +357,7 @@ export function Connections() {
   async function invite() {
     try {
       const result = await request("post", "/users/invitations", {});
-      setInvitation(result.url);
+      setInvitation(normalizeShareUrl(result.url));
     } catch (err) {
       showError(err);
     }
@@ -1140,7 +1140,7 @@ export function Profile() {
             className="btn btn-outline mt-3"
             onClick={() =>
               navigator.clipboard
-                .writeText(`${window.location.origin}/u/${user.username}`)
+                .writeText(buildShareUrl(`/u/${user.username}`))
                 .then(() => store.dispatch(toast("Public profile link copied")))
                 .catch(showError)
             }
@@ -1219,7 +1219,6 @@ export function UserSettings() {
   );
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
-  const [customServerUrl, setCustomServerUrl] = useState(() => getApiOrigin());
   useEffect(() => {
     getApkBuildLabel()
       .then((label) => {
@@ -1532,9 +1531,7 @@ export function UserSettings() {
                     className="btn btn-outline kit-dark-outline w-100 mt-3"
                     onClick={() =>
                       navigator.clipboard
-                        .writeText(
-                          `${window.location.origin}/u/${user.username}`,
-                        )
+                        .writeText(buildShareUrl(`/u/${user.username}`))
                         .then(() =>
                           store.dispatch(toast("Public profile link copied")),
                         )
@@ -1561,42 +1558,6 @@ export function UserSettings() {
                   <div className="setting-row">
                     <div><strong>App version</strong><p>{versionLabel}</p></div>
                   </div>
-                  {nativeApk && (
-                    <form
-                      className="setting-row"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const next = setServerOrigin(customServerUrl);
-                        setCustomServerUrl(next);
-                        dispatch(
-                          toast(
-                            next
-                              ? `Server updated to ${next}`
-                              : "Server URL cleared",
-                          ),
-                        );
-                      }}
-                    >
-                      <div style={{ flex: 1, marginRight: 12 }}>
-                        <strong>Server URL</strong>
-                        <p>Change hosting server or domain without rebuilding.</p>
-                        <input
-                          className="form-control mt-2"
-                          type="url"
-                          placeholder="https://your-domain.com"
-                          value={customServerUrl}
-                          onChange={(e) => setCustomServerUrl(e.target.value)}
-                          required
-                        />
-                      </div>
-                      <button
-                        type="submit"
-                        className="btn btn-outline kit-dark-outline"
-                      >
-                        Save
-                      </button>
-                    </form>
-                  )}
                   <div className="setting-row">
                     <div><strong>Check for updates</strong><p>Check for a newer version of Kit.</p></div>
                     <button type="button" className="btn btn-outline kit-dark-outline" disabled={checkingUpdate || applyingUpdate}

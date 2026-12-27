@@ -25,6 +25,8 @@ public final class KitAuthStore {
     private static final String KEY_PENDING_CALL_LINK = "pending_call_link";
     private static final String KEY_PENDING_CALL_AT = "pending_call_at";
     public static final String DEFAULT_ORIGIN = BuildConfig.DEFAULT_SERVER_ORIGIN != null ? BuildConfig.DEFAULT_SERVER_ORIGIN : "";
+    private static final String DISCOVERY_CONFIG_URL =
+        "https://raw.githubusercontent.com/Mudaliyar1/keepintouch/main/server-config.json";
 
     private KitAuthStore() {}
 
@@ -166,10 +168,44 @@ public final class KitAuthStore {
      * Refreshes access token synchronously on a background thread.
      * Returns 200 on success, 401/403 if session revoked, or -1 on network failure.
      */
+    public static synchronized String resolveOriginBlocking(Context ctx) {
+        String existing = getOrigin(ctx);
+        if (existing != null && !existing.isEmpty()) return existing;
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(DISCOVERY_CONFIG_URL + "?t=" + System.currentTimeMillis());
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            if (conn.getResponseCode() == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (
+                    BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                    )
+                ) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject json = new JSONObject(sb.toString());
+                String fetched = json.optString("origin", "").trim().replaceAll("/+$", "");
+                if (fetched.startsWith("https://") || fetched.startsWith("http://")) {
+                    setOrigin(ctx, fetched);
+                    return fetched;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return "";
+    }
+
     public static synchronized int refreshTokenBlocking(Context ctx) {
         String refreshToken = getRefreshToken(ctx);
         if (refreshToken == null || refreshToken.isEmpty()) return 401;
-        String origin = getOrigin(ctx);
+        String origin = resolveOriginBlocking(ctx);
         if (origin == null || origin.isEmpty()) return -1;
         HttpURLConnection conn = null;
         try {
@@ -221,7 +257,7 @@ public final class KitAuthStore {
     }
 
     public static void postWithAuth(Context ctx, String path, JSONObject payload) {
-        String origin = getOrigin(ctx);
+        String origin = resolveOriginBlocking(ctx);
         if (origin == null || origin.isEmpty()) return;
         String token = getAccessToken(ctx);
         if (token == null || token.isEmpty()) {

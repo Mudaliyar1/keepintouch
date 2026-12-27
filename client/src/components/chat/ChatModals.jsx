@@ -50,6 +50,7 @@ export function ChatModals({
   onConfirmMemberAction,
   onMute,
   onMessageAction,
+  onBulkDeleteMessages,
   onForward,
   onSubmitReport,
   onViewPhoto,
@@ -104,6 +105,10 @@ export function ChatModals({
     info: "Message info",
     edit: "Edit message",
     delete: "Delete message?",
+    "bulk-delete":
+      modal.messages?.length > 1
+        ? `Delete ${modal.messages.length} messages?`
+        : "Delete message?",
     group: "Create a group",
     new: "New conversation",
     forward: "Forward message",
@@ -669,35 +674,95 @@ export function ChatModals({
         </form>
       )}
 
-      {modal.type === "delete" && (
+      {modal.type === "delete" && (() => {
+        const canEveryone =
+          String(modal.message?.sender?._id || modal.message?.sender) ===
+            String(user._id) &&
+          !modal.message?.deletedAt &&
+          !modal.message?.state;
+        return (
+          <div>
+            <p className="mb-3">
+              {canEveryone
+                ? "Choose whether to delete this message just for you or for everyone in the chat."
+                : "Remove this message from your view of this conversation?"}
+            </p>
+            <div className="d-flex flex-wrap justify-content-end gap-2">
+              <button
+                type="button"
+                className="btn btn-outline"
+                disabled={actionPending}
+                onClick={() => setModal(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                disabled={actionPending}
+                onClick={() => onMessageAction(modal.message, "hide")}
+              >
+                {actionPending ? "Deleting…" : "Delete for me"}
+              </button>
+              {canEveryone && (
+                <button
+                  type="button"
+                  className="btn btn-danger rounded-pill px-4"
+                  disabled={actionPending}
+                  onClick={() => onMessageAction(modal.message, "delete")}
+                >
+                  {actionPending ? "Deleting…" : "Delete for everyone"}
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {modal.type === "bulk-delete" && (
         <div>
-          <p>
-            {modal.mode === "delete"
-              ? "Remove this message from the conversation for all participants?"
-              : "Remove this message from your view of this conversation?"}
+          <p className="mb-3">
+            {modal.canEveryone
+              ? `Choose whether to delete these ${modal.messages?.length || 0} messages just for you or for everyone in the chat.`
+              : `Remove these ${modal.messages?.length || 0} messages from your view of this conversation?`}
           </p>
           <div className="d-flex flex-wrap justify-content-end gap-2">
             <button
               type="button"
               className="btn btn-outline"
-              onClick={() =>
-                setModal({ type: "message", message: modal.message })
-              }
+              disabled={actionPending}
+              onClick={() => setModal(null)}
             >
               Cancel
             </button>
             <button
               type="button"
-              className="btn btn-danger rounded-pill px-4"
+              className="btn btn-outline"
               disabled={actionPending}
-              onClick={() => onMessageAction(modal.message, modal.mode)}
+              onClick={() =>
+                onBulkDeleteMessages?.(
+                  "hide",
+                  (modal.messages || []).map((m) => m._id),
+                )
+              }
             >
-              {actionPending
-                ? "Deleting…"
-                : modal.mode === "delete"
-                  ? "Delete for everyone"
-                  : "Delete for me"}
+              {actionPending ? "Deleting…" : "Delete for me"}
             </button>
+            {modal.canEveryone && (
+              <button
+                type="button"
+                className="btn btn-danger rounded-pill px-4"
+                disabled={actionPending}
+                onClick={() =>
+                  onBulkDeleteMessages?.(
+                    "delete",
+                    (modal.messages || []).map((m) => m._id),
+                  )
+                }
+              >
+                {actionPending ? "Deleting…" : "Delete for everyone"}
+              </button>
+            )}
           </div>
         </div>
       )}

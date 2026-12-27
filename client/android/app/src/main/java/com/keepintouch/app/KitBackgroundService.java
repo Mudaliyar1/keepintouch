@@ -189,7 +189,7 @@ public class KitBackgroundService extends Service {
                     continue;
                 }
 
-                String origin = KitAuthStore.getOrigin(this);
+                String origin = KitAuthStore.resolveOriginBlocking(this);
                 if (origin == null || origin.isEmpty()) {
                     try {
                         Thread.sleep(backoffMs);

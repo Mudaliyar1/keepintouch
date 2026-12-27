@@ -32,6 +32,7 @@ import { readCachedValue, writeCachedValue } from "../services/localCache";
 import {
   addLocalNotification,
   emit,
+  normalizeShareUrl,
   refresh,
   request,
   showError,
@@ -1179,33 +1180,56 @@ export function Chats({ groupsOnly = false }) {
         : [...old, messageId],
     );
 
-  async function bulkDeleteForMe() {
-    if (!selected.length) return;
+  async function bulkDeleteMessages(mode = "hide", targetIds = selected) {
+    const ids = Array.isArray(targetIds) ? [...targetIds] : [];
+    if (!ids.length) return;
     setActionPending(true);
-    const ids = [...selected];
     const succeeded = [];
+    const updatedRows = new Map();
     const failed = [];
     for (const messageId of ids) {
       try {
-        await request("patch", `/chat/messages/${messageId}`, {
-          action: "hide",
+        const res = await request("patch", `/chat/messages/${messageId}`, {
+          action: mode === "delete" ? "delete" : "hide",
         });
         succeeded.push(messageId);
+        if (mode === "delete" && res?._id) {
+          updatedRows.set(messageId, res);
+        }
       } catch {
         failed.push(messageId);
       }
     }
     if (succeeded.length) {
-      updateMessages((old) =>
-        old.filter((row) => !succeeded.includes(row._id)),
-      );
+      if (mode === "delete") {
+        updateMessages((old) =>
+          old.map((row) =>
+            updatedRows.has(row._id)
+              ? mergeMessage(row, updatedRows.get(row._id))
+              : row,
+          ),
+        );
+      } else {
+        updateMessages((old) =>
+          old.filter((row) => !succeeded.includes(row._id)),
+        );
+      }
       listings.reload();
     }
     setSelected(failed);
+    setModal(null);
     setActionPending(false);
     if (failed.length) {
       store.dispatch(
         toast(`Deleted ${succeeded.length}; ${failed.length} failed`),
+      );
+    } else if (mode === "delete") {
+      store.dispatch(
+        toast(
+          succeeded.length === 1
+            ? "Message deleted for everyone"
+            : `${succeeded.length} messages deleted for everyone`,
+        ),
       );
     } else {
       store.dispatch(
@@ -1682,9 +1706,19 @@ export function Chats({ groupsOnly = false }) {
                               mode: singleOwn ? "delete" : "hide",
                               message: singleSelected,
                             });
-                            setSelected([]);
-                          } else {
-                            bulkDeleteForMe();
+                          } else if (selectedMessages.length > 1) {
+                            const canEveryone = selectedMessages.every(
+                              (row) =>
+                                String(row.sender?._id || row.sender) ===
+                                  String(user._id) &&
+                                !row.deletedAt &&
+                                !row.state,
+                            );
+                            setModal({
+                              type: "bulk-delete",
+                              messages: selectedMessages,
+                              canEveryone,
+                            });
                           }
                         }}
                       >
@@ -2353,7 +2387,7 @@ export function Chats({ groupsOnly = false }) {
             const data = await request("post", "/users/invitations", {
               conversation: id,
             });
-            await navigator.clipboard.writeText(data.url);
+            await navigator.clipboard.writeText(normalizeShareUrl(data.url));
             store.dispatch(toast("Invitation link copied"));
           } catch (err) {
             showInfoNotice(err?.response?.data?.error || err?.message || "Failed to copy invite link");
@@ -2547,7 +2581,10 @@ export function Chats({ groupsOnly = false }) {
           setModal(null);
           await applyMute([convoId], opts);
         }}
-        onMessageAction={messageAction}
+        onMessageAction={(message, kind, value) =>
+          messageAction(message, kind, value).then(() => setSelected([]))
+        }
+        onBulkDeleteMessages={bulkDeleteMessages}
         onForward={(targetConversationId, messageIds) => {
           const ids = Array.isArray(messageIds) ? messageIds : [messageIds];
           return Promise.all(

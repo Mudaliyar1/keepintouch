@@ -961,7 +961,7 @@ export function MessageContextMenu({
                 }
               >
                 <Trash2 size={15} />
-                <span>Delete</span>
+                <span>Delete for me</span>
               </button>
               {!message.deletedAt && !own && (
                 <button

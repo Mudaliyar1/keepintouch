@@ -41,11 +41,20 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Resolve server origin from variable or server-config.json
+        id: server_origin
+        run: |
+          ORIGIN="${{ vars.KIT_SERVER_ORIGIN || vars.VITE_API_URL || '' }}"
+          if [ -z "$ORIGIN" ] && [ -f server-config.json ]; then
+            ORIGIN=$(node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync('server-config.json','utf8'));console.log((d.origin||'').replace(/\/+$/,''))")
+          fi
+          echo "origin=$ORIGIN" >> "$GITHUB_OUTPUT"
+
       - name: Build web bundle for Android APK
         env:
-          VITE_SERVER_ORIGIN: ${{ vars.KIT_SERVER_ORIGIN || vars.VITE_API_URL || '' }}
-          VITE_API_URL: ${{ vars.VITE_API_URL || vars.KIT_SERVER_ORIGIN || '' }}
-          VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL || vars.VITE_API_URL || vars.KIT_SERVER_ORIGIN || '' }}
+          VITE_SERVER_ORIGIN: ${{ steps.server_origin.outputs.origin }}
+          VITE_API_URL: ${{ steps.server_origin.outputs.origin }}
+          VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL || steps.server_origin.outputs.origin }}
         run: npm run build -w client
 
       - name: Sync Capacitor Android project
@@ -86,7 +95,7 @@ jobs:
           ./gradlew assembleRelease \
             -PkitVersionCode=${{ github.run_number }} \
             -PkitVersionName=1.0.${{ github.run_number }} \
-            -PkitServerOrigin="${{ vars.KIT_SERVER_ORIGIN || vars.VITE_API_URL || '' }}" \
+            -PkitServerOrigin="${{ steps.server_origin.outputs.origin }}" \
             -PkitStoreFile="$KEYSTORE_PATH" \
             -PkitStorePassword="$STORE_PASS" \
             -PkitKeyAlias="$KEY_ALIAS" \
