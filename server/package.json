@@ -22,6 +22,7 @@
     "libphonenumber-js": "^1.12.8",
     "mongoose": "^9.13.6",
     "multer": "^2.0.2",
+    "redis": "^6.4.0",
     "socket.io": "^4.8.1",
     "web-push": "^3.6.7",
     "zod": "^4.6.7"

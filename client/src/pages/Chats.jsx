@@ -28,6 +28,7 @@ import {
 } from "../components/NotificationsDrawer";
 import { useCalls } from "../components/callContext";
 import { useData, action } from "../hooks/useData";
+import { readCachedValue, writeCachedValue } from "../services/localCache";
 import {
   addLocalNotification,
   emit,
@@ -300,6 +301,16 @@ export function Chats({ groupsOnly = false }) {
     setMessages((old) => {
       const next = rows(old);
       messageRef.current = next;
+      if (user?._id && id) {
+        const snapshot = next.filter((m) => !m?.state).slice(-80);
+        writeCachedValue(user._id, `chat:${id}`, {
+          messages: snapshot,
+          calls: callHistory.slice(-40),
+          cursor,
+          more,
+          updatedAt: Date.now(),
+        });
+      }
       return next;
     });
   };
@@ -428,6 +439,18 @@ export function Chats({ groupsOnly = false }) {
           : data.nextCursor || (data.hasMore ? data.messages[0]?._id : null),
       );
       setMore((old) => (background && old ? old : data.hasMore));
+      if (!before && !search && user?._id) {
+        writeCachedValue(user._id, `chat:${activeId}`, {
+          messages: mergeMessages(
+            replace ? [] : messageRef.current.filter((m) => !m?.state),
+            data.messages,
+          ).slice(-80),
+          calls: (data.calls || []).slice(-40),
+          cursor: data.nextCursor || (data.hasMore ? data.messages[0]?._id : null),
+          more: Boolean(data.hasMore),
+          updatedAt: Date.now(),
+        });
+      }
       markRead(data.messages, activeId);
     } catch (err) {
       if (!ticket.controller.signal.aborted && current.current === activeId) {
@@ -473,8 +496,30 @@ export function Chats({ groupsOnly = false }) {
     messageRef.current = [];
     readIds.current = new Set();
     appliedSearch.current = "";
-    load();
+    let cancelled = false;
+    if (id && user?._id) {
+      readCachedValue(user._id, `chat:${id}`).then((cached) => {
+        if (cancelled || current.current !== id) return;
+        if (cached && (cached.messages?.length || cached.calls?.length)) {
+          const cachedMsgs = cached.messages || [];
+          messageRef.current = cachedMsgs;
+          setMessages(cachedMsgs);
+          setCallHistory(cached.calls || []);
+          setCursor(cached.cursor || null);
+          setMore(Boolean(cached.more));
+          loadedIdRef.current = id;
+          setLoading(false);
+          requestScroll("auto");
+          load(undefined, "", true, true);
+        } else {
+          load();
+        }
+      });
+    } else {
+      load();
+    }
     return () => {
+      cancelled = true;
       historyRequest.current?.controller.abort();
       historyRequest.current = null;
       clearTimeout(searchTimer.current);

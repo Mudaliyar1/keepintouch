@@ -1,23 +1,26 @@
 package com.keepintouch.app;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.Rational;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
-import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -26,12 +29,6 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
-import java.io.BufferedInputStream;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
@@ -50,6 +47,16 @@ public class CallBridgePlugin extends Plugin {
     private static final String MSG_CHANNEL_ID = "kit_messages";
     private static final AtomicInteger NOTIF_SEQ = new AtomicInteger(5000);
 
+    private volatile String desiredRoute = "earpiece";
+    private volatile boolean callAudioActive = false;
+    private final Handler audioHandler = new Handler(Looper.getMainLooper());
+    private Object commDeviceListener = null;
+    private final Runnable enforceAudioRunnable = () -> {
+        if (callAudioActive) {
+            setAudioRouteInternal(desiredRoute, AudioManager.MODE_IN_COMMUNICATION);
+        }
+    };
+
     @PluginMethod
     public void startCall(PluginCall call) {
         String peerName = call.getString("peerName", "Your contact");
@@ -57,11 +64,19 @@ public class CallBridgePlugin extends Plugin {
         String status = call.getString("status", "answered");
         KitBackgroundService.dismissIncomingCall(getContext());
         CallService.startCallService(getContext(), peerName, callType, status);
+        callAudioActive = true;
+        setVolumeStreamVoiceCall(true);
+        registerCommDeviceListener();
         call.resolve(new JSObject().put("active", true));
     }
 
     @PluginMethod
     public void stopCall(PluginCall call) {
+        callAudioActive = false;
+        desiredRoute = "earpiece";
+        audioHandler.removeCallbacks(enforceAudioRunnable);
+        unregisterCommDeviceListener();
+        setVolumeStreamVoiceCall(false);
         CallService.stopCallService(getContext());
         setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
         call.resolve(new JSObject().put("active", false));
@@ -89,7 +104,14 @@ public class CallBridgePlugin extends Plugin {
     public void setSpeaker(PluginCall call) {
         boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", false));
         String route = call.getString("route", speaker ? "speaker" : "earpiece");
+        desiredRoute = route;
+        callAudioActive = true;
+        setVolumeStreamVoiceCall(true);
+        registerCommDeviceListener();
         setAudioRouteInternal(route, AudioManager.MODE_IN_COMMUNICATION);
+        audioHandler.removeCallbacks(enforceAudioRunnable);
+        audioHandler.postDelayed(enforceAudioRunnable, 250);
+        audioHandler.postDelayed(enforceAudioRunnable, 750);
         call.resolve(new JSObject().put("speaker", "speaker".equals(route)).put("route", route));
     }
 
@@ -156,117 +178,55 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void getAppInfo(PluginCall call) {
+        long versionCode = 1L;
+        String versionName = "1.0";
+        try {
+            PackageInfo info = getContext().getPackageManager().getPackageInfo(
+                getContext().getPackageName(),
+                0
+            );
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                versionCode = info.getLongVersionCode();
+            } else {
+                versionCode = info.versionCode;
+            }
+            if (info.versionName != null) versionName = info.versionName;
+        } catch (Exception ignored) {}
         JSObject ret = new JSObject();
-        ret.put("versionCode", OtaManager.getInstalledVersionCode(getContext()));
-        ret.put("versionName", OtaManager.getInstalledVersionName(getContext()));
-        ret.put("otaVersion", KitAuthStore.getOtaVersion(getContext()));
+        ret.put("versionCode", versionCode);
+        ret.put("versionName", versionName);
         call.resolve(ret);
     }
 
     @PluginMethod
-    public void checkWebUpdate(PluginCall call) {
-        new Thread(() -> {
-            JSONObject res = OtaManager.syncWebBundleBlocking(getContext());
-            JSObject ret = new JSObject();
-            ret.put("updated", res.optBoolean("updated", false));
-            ret.put("version", res.optString("version", ""));
-            call.resolve(ret);
-        }, "KitOtaSync").start();
+    public void setServerOrigin(PluginCall call) {
+        String origin = call.getString("origin", "");
+        KitAuthStore.setOrigin(getContext(), origin);
+        if (KitAuthStore.hasSession(getContext()) && KitAuthStore.isNotificationsEnabled(getContext())) {
+            KitBackgroundService.ensureRunning(getContext());
+        }
+        call.resolve(new JSObject().put("origin", KitAuthStore.getOrigin(getContext())));
     }
 
     @PluginMethod
-    public void applyWebUpdate(PluginCall call) {
-        File active = OtaManager.getActiveDirIfValid(getContext());
-        if (active == null || getBridge() == null) {
-            call.resolve(new JSObject().put("applied", false));
-            return;
-        }
-        if (getActivity() != null) {
-            getActivity().runOnUiThread(() -> {
-                getBridge().setServerBasePath(active.getAbsolutePath());
-                call.resolve(new JSObject().put("applied", true));
-            });
-            return;
-        }
-        call.resolve(new JSObject().put("applied", false));
-    }
-
-    @PluginMethod
-    public void downloadAndInstallApk(PluginCall call) {
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !getContext().getPackageManager().canRequestPackageInstalls()
-        ) {
-            try {
-                Intent permIntent = new Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + getContext().getPackageName())
-                );
-                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(permIntent);
-            } catch (Exception ignored) {}
-            call.resolve(new JSObject().put("started", false).put("needsInstallPermission", true));
-            return;
-        }
-
+    public void openUpdatePage(PluginCall call) {
         String rawUrl = call.getString("url", "");
-        String targetUrl = (rawUrl != null && rawUrl.startsWith("https://"))
+        String baseOrigin = KitAuthStore.getOrigin(getContext());
+        String targetUrl = (rawUrl != null && (rawUrl.startsWith("https://") || rawUrl.startsWith("http://")))
             ? rawUrl
-            : (KitAuthStore.getOrigin(getContext()) + "/api/public/apk");
-        new Thread(() -> {
-            HttpURLConnection conn = null;
-            try {
-                File dir = new File(getContext().getCacheDir(), "updates");
-                if (!dir.exists()) dir.mkdirs();
-                File apkFile = new File(dir, "KeepInTouch.apk");
-                if (apkFile.exists()) apkFile.delete();
-
-                URL url = new URL(targetUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setInstanceFollowRedirects(true);
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(60000);
-                if (conn.getResponseCode() != 200) {
-                    call.reject("Could not download APK update (HTTP " + conn.getResponseCode() + ")");
-                    return;
-                }
-                byte[] buf = new byte[16384];
-                try (
-                    InputStream in = new BufferedInputStream(conn.getInputStream());
-                    FileOutputStream out = new FileOutputStream(apkFile)
-                ) {
-                    int n;
-                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-                }
-                if (!apkFile.isFile() || apkFile.length() < 100_000) {
-                    call.reject("Downloaded APK file was incomplete");
-                    return;
-                }
-
-                Uri apkUri = FileProvider.getUriForFile(
-                    getContext(),
-                    getContext().getPackageName() + ".fileprovider",
-                    apkFile
-                );
-                Intent installIntent = new Intent(Intent.ACTION_VIEW);
-                installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-                installIntent.addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION |
-                    Intent.FLAG_ACTIVITY_NEW_TASK |
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-                );
-                if (getActivity() != null) {
-                    getActivity().runOnUiThread(() -> getActivity().startActivity(installIntent));
-                } else {
-                    getContext().startActivity(installIntent);
-                }
-                call.resolve(new JSObject().put("started", true));
-            } catch (Exception e) {
-                call.reject(e.getMessage() != null ? e.getMessage() : "Update failed");
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-        }, "KitApkUpdate").start();
+            : (!baseOrigin.isEmpty() ? (baseOrigin + "/api/public/apk") : "");
+        if (targetUrl.isEmpty()) {
+            call.resolve(new JSObject().put("opened", false));
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            call.resolve(new JSObject().put("opened", true));
+        } catch (Exception e) {
+            call.resolve(new JSObject().put("opened", false));
+        }
     }
 
     @PluginMethod
@@ -397,11 +357,63 @@ public class CallBridgePlugin extends Plugin {
         }
     }
 
+    private void setVolumeStreamVoiceCall(boolean active) {
+        Activity activity = getActivity();
+        if (activity == null) return;
+        activity.runOnUiThread(() -> {
+            try {
+                activity.setVolumeControlStream(
+                    active
+                        ? AudioManager.STREAM_VOICE_CALL
+                        : AudioManager.USE_DEFAULT_STREAM_TYPE
+                );
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void registerCommDeviceListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || commDeviceListener != null) return;
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            AudioManager.OnCommunicationDeviceChangedListener listener = device -> {
+                if (!callAudioActive || device == null) return;
+                int type = device.getType();
+                if (!"speaker".equals(desiredRoute) && type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    audioHandler.removeCallbacks(enforceAudioRunnable);
+                    audioHandler.postDelayed(enforceAudioRunnable, 60);
+                }
+            };
+            am.addOnCommunicationDeviceChangedListener(
+                ContextCompat.getMainExecutor(getContext()),
+                listener
+            );
+            commDeviceListener = listener;
+        } catch (Exception ignored) {}
+    }
+
+    private void unregisterCommDeviceListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || commDeviceListener == null) return;
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.removeOnCommunicationDeviceChangedListener(
+                    (AudioManager.OnCommunicationDeviceChangedListener) commDeviceListener
+                );
+            }
+        } catch (Exception ignored) {
+        } finally {
+            commDeviceListener = null;
+        }
+    }
+
     private void setAudioRouteInternal(String route, int mode) {
         try {
             AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
-            am.setMode(mode);
+            if (am.getMode() != mode) {
+                am.setMode(mode);
+            }
             if (mode == AudioManager.MODE_NORMAL) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     am.clearCommunicationDevice();
@@ -415,6 +427,14 @@ public class CallBridgePlugin extends Plugin {
             boolean wantsSpeaker = "speaker".equals(route);
             boolean wantsEarpiece = "earpiece".equals(route);
             boolean wantsBt = !wantsSpeaker && !wantsEarpiece;
+
+            if (!wantsBt) {
+                am.setBluetoothScoOn(false);
+                am.stopBluetoothSco();
+            }
+            if (!wantsSpeaker) {
+                am.setSpeakerphoneOn(false);
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 List<AudioDeviceInfo> devices = am.getAvailableCommunicationDevices();
@@ -443,8 +463,6 @@ public class CallBridgePlugin extends Plugin {
                 am.startBluetoothSco();
                 am.setBluetoothScoOn(true);
             } else {
-                am.setBluetoothScoOn(false);
-                am.stopBluetoothSco();
                 am.setSpeakerphoneOn(wantsSpeaker);
             }
         } catch (Exception ignored) {}
@@ -460,8 +478,13 @@ public class CallBridgePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        CallService.stopCallService(getContext());
-        setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
+        audioHandler.removeCallbacks(enforceAudioRunnable);
+        unregisterCommDeviceListener();
+        if (!CallService.isCallActive()) {
+            callAudioActive = false;
+            desiredRoute = "earpiece";
+            setAudioRouteInternal("earpiece", AudioManager.MODE_NORMAL);
+        }
         super.handleOnDestroy();
     }
 }

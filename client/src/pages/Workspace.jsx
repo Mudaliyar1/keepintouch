@@ -69,9 +69,11 @@ import {
 } from "../services/push";
 import {
   clearSession,
+  getApiOrigin,
   isNativeAndroidApp,
   profile,
   request,
+  setServerOrigin,
   showError,
   socket,
   store,
@@ -1217,6 +1219,7 @@ export function UserSettings() {
   );
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [customServerUrl, setCustomServerUrl] = useState(() => getApiOrigin());
   useEffect(() => {
     getApkBuildLabel()
       .then((label) => {
@@ -1558,6 +1561,42 @@ export function UserSettings() {
                   <div className="setting-row">
                     <div><strong>App version</strong><p>{versionLabel}</p></div>
                   </div>
+                  {nativeApk && (
+                    <form
+                      className="setting-row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const next = setServerOrigin(customServerUrl);
+                        setCustomServerUrl(next);
+                        dispatch(
+                          toast(
+                            next
+                              ? `Server updated to ${next}`
+                              : "Server URL cleared",
+                          ),
+                        );
+                      }}
+                    >
+                      <div style={{ flex: 1, marginRight: 12 }}>
+                        <strong>Server URL</strong>
+                        <p>Change hosting server or domain without rebuilding.</p>
+                        <input
+                          className="form-control mt-2"
+                          type="url"
+                          placeholder="https://your-domain.com"
+                          value={customServerUrl}
+                          onChange={(e) => setCustomServerUrl(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="btn btn-outline kit-dark-outline"
+                      >
+                        Save
+                      </button>
+                    </form>
+                  )}
                   <div className="setting-row">
                     <div><strong>Check for updates</strong><p>Check for a newer version of Kit.</p></div>
                     <button type="button" className="btn btn-outline kit-dark-outline" disabled={checkingUpdate || applyingUpdate}
@@ -1598,11 +1637,7 @@ export function UserSettings() {
                         setApplyingUpdate(true);
                         try {
                           const res = await applyAppUpdate();
-                          if (res === "needs-permission") {
-                            setUpdateStatus(
-                              "Allow 'Install unknown apps' in Android Settings, then tap Update now again.",
-                            );
-                          } else if (!res) {
+                          if (!res) {
                             setUpdateStatus("No update is waiting.");
                           }
                         } catch {

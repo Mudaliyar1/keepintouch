@@ -2,6 +2,7 @@ import express from "express";
 import crypto from "node:crypto";
 import { z } from "zod";
 import {
+  Block,
   Call,
   Connection,
   Conversation,
@@ -12,7 +13,7 @@ import {
   Receipt,
   User,
 } from "../models.js";
-import { fail, objectId } from "../security.js";
+import { fail, objectId, pair, publicUser } from "../security.js";
 import {
   allowed,
   blocked,
@@ -22,12 +23,17 @@ import {
   directConversation,
   emitUser,
   hasActiveUserStream,
+  isUserOnlineAnywhere,
   notify,
   requireMember,
   sharedGroup,
   visibleUser,
 } from "../services/social.js";
-import { pair } from "../security.js";
+import {
+  cacheWrap,
+  convsCacheKey,
+  invalidateConversationCaches,
+} from "../services/cache.js";
 import { getActiveGroupCalls } from "./calls.js";
 
 export const chatRouter = express.Router();
@@ -63,7 +69,9 @@ const messageInput = z.object({
 });
 async function presentMessages(messages, user) {
   if (!messages.length) return [];
-  const rows = messages.map((message) => message.toObject());
+  const rows = messages.map((message) =>
+    typeof message.toObject === "function" ? message.toObject() : { ...message },
+  );
   const senderIds = [...new Set(rows.map((row) => String(row.sender)))];
   const mediaIds = rows
     .filter((row) => row.media && !row.deletedAt)
@@ -251,6 +259,7 @@ export async function sendMessage(user, input) {
   const senderRecipientIds = row.recipientIds;
   delete row.recipientIds;
   await broadcastConversation(conversation.id, "message", row);
+  invalidateConversationCaches(Member, conversation.id).catch(() => {});
   const members = await Member.find({
     conversation: conversation.id,
     user: { $ne: user.id },
@@ -487,131 +496,284 @@ export async function syncPendingDeliveries(user, socket) {
   }
 }
 chatRouter.get("/conversations", async (req, res) => {
-  const memberships = await Member.find({
-    user: req.user.id,
-    deleted: { $ne: true },
-  })
-    .populate("conversation")
-    .sort({ pinned: -1, updatedAt: -1 });
-  const rows = await Promise.all(
-    memberships.map(async (member) => {
+  const viewerId = req.user.id;
+  const payload = await cacheWrap(convsCacheKey(viewerId), 15, async () => {
+    const memberships = await Member.find({
+      user: viewerId,
+      deleted: { $ne: true },
+    })
+      .populate("conversation")
+      .sort({ pinned: -1, updatedAt: -1 });
+    const activeMemberships = memberships.filter(
+      (m) => m.conversation && !m.conversation.restricted,
+    );
+    if (!activeMemberships.length) return [];
+
+    const directConvIds = activeMemberships
+      .filter((m) => m.conversation.type === "direct")
+      .map((m) => m.conversation._id);
+    const groupIds = activeMemberships
+      .filter((m) => m.conversation.type === "group")
+      .map((m) => m.conversation._id);
+
+    const [
+      otherDirectMembers,
+      myBlocks,
+      myConnections,
+      activeGroupCalls,
+      groupCounts,
+      myGroupConvIds,
+    ] = await Promise.all([
+      directConvIds.length
+        ? Member.find({
+            conversation: { $in: directConvIds },
+            user: { $ne: viewerId },
+          }).lean()
+        : [],
+      Block.find({ $or: [{ owner: viewerId }, { target: viewerId }] }).lean(),
+      Connection.find({ users: viewerId, state: "accepted" }).lean(),
+      getActiveGroupCalls(groupIds),
+      groupIds.length
+        ? Member.aggregate([
+            { $match: { conversation: { $in: groupIds } } },
+            { $group: { _id: "$conversation", count: { $sum: 1 } } },
+          ])
+        : [],
+      Member.find({ user: viewerId }).distinct("conversation"),
+    ]);
+
+    const otherByConv = new Map(
+      otherDirectMembers.map((m) => [String(m.conversation), String(m.user)]),
+    );
+    const blockedIds = new Set();
+    for (const b of myBlocks) {
+      const o = String(b.owner);
+      const t = String(b.target);
+      if (o !== String(viewerId)) blockedIds.add(o);
+      if (t !== String(viewerId)) blockedIds.add(t);
+    }
+    const connectedIds = new Set();
+    for (const c of myConnections) {
+      for (const uid of c.users || []) {
+        if (String(uid) !== String(viewerId)) connectedIds.add(String(uid));
+      }
+    }
+
+    const peerUserIds = [
+      ...new Set(
+        otherDirectMembers
+          .map((m) => String(m.user))
+          .filter((uid) => uid && !blockedIds.has(uid)),
+      ),
+    ];
+
+    const nonConnectedPeerIds = peerUserIds.filter((uid) => !connectedIds.has(uid));
+    let sharedPeerIds = new Set();
+    let peerUsers = [];
+    if (peerUserIds.length) {
+      const validMyGroupConvs = myGroupConvIds.length
+        ? await Conversation.find({
+            _id: { $in: myGroupConvIds },
+            type: "group",
+            restricted: { $ne: true },
+          }).distinct("_id")
+        : [];
+      const [usersLoaded, sharedUsersLoaded] = await Promise.all([
+        User.find({ _id: { $in: peerUserIds } }),
+        nonConnectedPeerIds.length && validMyGroupConvs.length
+          ? Member.find({
+              conversation: { $in: validMyGroupConvs },
+              user: { $in: nonConnectedPeerIds },
+            }).distinct("user")
+          : [],
+      ]);
+      peerUsers = usersLoaded;
+      sharedPeerIds = new Set(sharedUsersLoaded.map(String));
+    }
+
+    const onlineCheckIds = peerUsers
+      .filter((u) => {
+        if (u.status !== "active" || !u.emailVerified) return false;
+        const priv = u.privacy?.online || "connections";
+        return (
+          priv === "everyone" ||
+          (priv === "connections" && connectedIds.has(u.id)) ||
+          String(viewerId) === u.id
+        );
+      })
+      .map((u) => u.id);
+    const onlineSet = new Set();
+    await Promise.all(
+      onlineCheckIds.map(async (uid) => {
+        if (await isUserOnlineAnywhere(uid)) onlineSet.add(uid);
+      }),
+    );
+
+    const peerById = new Map();
+    const canMsgByPeerId = new Map();
+    for (const target of peerUsers) {
+      if (target.status !== "active" || !target.emailVerified) continue;
+      const isConn = connectedIds.has(target.id);
+      const isGroupPeer = sharedPeerIds.has(target.id);
+      const can = (key) =>
+        target.privacy[key] === "everyone" ||
+        (target.privacy[key] === "connections" &&
+          (isConn || (isGroupPeer && (key === "avatar" || key === "about")))) ||
+        String(viewerId) === target.id;
+      peerById.set(target.id, {
+        ...publicUser(target),
+        ...(can("avatar") && { avatar: target.avatar }),
+        ...(can("about") && { about: target.about }),
+        ...(can("lastSeen") && { lastSeen: target.lastSeen }),
+        ...(can("online")
+          ? {
+              availability: target.availability,
+              online: onlineSet.has(target.id),
+            }
+          : {}),
+      });
+      canMsgByPeerId.set(
+        target.id,
+        isConn ||
+          ((target.privacy?.groupMessages || "everyone") === "everyone" &&
+            isGroupPeer),
+      );
+    }
+
+    const eligibleRows = [];
+    for (const member of activeMemberships) {
       const conversation = member.conversation;
-      if (!conversation || conversation.restricted) return null;
       let peer;
       let isConnected = true;
       let canMessage = true;
       if (conversation.type === "direct") {
-        const other = await Member.findOne({
-          conversation: conversation.id,
-          user: { $ne: req.user.id },
-        });
-        isConnected = other ? await connected(req.user.id, other.user) : false;
-        const isShared =
-          other && !isConnected
-            ? await sharedGroup(req.user.id, other.user)
-            : false;
-        peer =
-          other &&
-          (await visibleUser(req.user.id, await User.findById(other.user), {
-            inSharedGroup: isShared,
-          }));
-        if (!peer) return null;
-        canMessage = isConnected || (await canDirectMessage(req.user.id, other.user));
+        const otherId = otherByConv.get(conversation.id);
+        peer = otherId ? peerById.get(otherId) : null;
+        if (!peer) continue;
+        isConnected = connectedIds.has(otherId);
+        canMessage = Boolean(canMsgByPeerId.get(otherId));
       }
-      const since = sinceDate(member);
-      const filter = {
-        conversation: conversation.id,
-        ...visibilityFilter(req.user._id),
-        hiddenBy: { $ne: req.user.id },
-        ...(since && { createdAt: { $gt: since } }),
-      };
-      const [last, unreadCount, lastCall] = await Promise.all([
-        Message.findOne(filter).sort({ _id: -1 }),
-        Message.countDocuments({
-          ...filter,
-          sender: { $ne: req.user.id },
-          createdAt: {
-            $gt: new Date(
-              Math.max(
-                member.readAt?.getTime() || 0,
-                since?.getTime() || 0,
-              ),
-            ),
-          },
-        }),
-        conversation.type === "direct" || conversation.type === "group"
-          ? Call.findOne({
-              conversation: conversation.id,
-              $or: [
-                { caller: req.user.id },
-                { recipient: req.user.id },
-                { participants: req.user.id },
-              ],
-              ...(since && { createdAt: { $gt: since } }),
-            })
-              .sort({ _id: -1 })
-              .lean()
-          : null,
-      ]);
-      return {
-        ...conversation.toObject(),
+      eligibleRows.push({
+        member,
+        conversation,
         peer,
-        connected: isConnected,
+        isConnected,
         canMessage,
-        settings: {
-          pinned: member.pinned,
-          archived: member.archived,
-          muted: member.muted,
-          unread: member.unread,
-          role: member.role,
-        },
-        last,
-        lastCall,
-        unreadCount,
-      };
-    }),
-  );
-  const visibleRows = rows.filter(Boolean);
-  const groupIds = visibleRows
-    .filter((row) => row.type === "group")
-    .map((row) => row._id);
-  const [activeGroupCalls, groupCounts] = await Promise.all([
-    getActiveGroupCalls(groupIds),
-    groupIds.length
-      ? Member.aggregate([
-          { $match: { conversation: { $in: groupIds } } },
-          { $group: { _id: "$conversation", count: { $sum: 1 } } },
-        ])
-      : [],
-  ]);
-  const memberCountMap = new Map(
-    groupCounts.map((item) => [String(item._id), item.count]),
-  );
-  for (const row of visibleRows) {
-    if (row.type === "group") {
-      row.activeCall = activeGroupCalls.get(String(row._id)) || null;
-      row.memberCount = memberCountMap.get(String(row._id)) || 0;
+        since: sinceDate(member),
+      });
     }
-  }
-  const previews = await presentMessages(
-    visibleRows.map((row) => row.last).filter(Boolean),
-    req.user.id,
-  );
-  const previewById = new Map(previews.map((row) => [String(row._id), row]));
-  for (const row of visibleRows)
-    if (row.last) row.last = previewById.get(String(row.last._id));
-  const activity = (row) =>
-    Math.max(
-      new Date(row.last?.createdAt || row.createdAt),
-      new Date(row.lastCall?.createdAt || row.createdAt),
+    if (!eligibleRows.length) return [];
+
+    const lastMsgFilters = eligibleRows.map(({ conversation, since }) => ({
+      conversation: conversation._id,
+      ...visibilityFilter(req.user._id),
+      hiddenBy: { $ne: req.user._id },
+      ...(since && { createdAt: { $gt: since } }),
+    }));
+    const unreadFilters = eligibleRows.map(({ member, conversation, since }) => ({
+      conversation: conversation._id,
+      ...visibilityFilter(req.user._id),
+      hiddenBy: { $ne: req.user._id },
+      sender: { $ne: req.user._id },
+      createdAt: {
+        $gt: new Date(
+          Math.max(member.readAt?.getTime() || 0, since?.getTime() || 0),
+        ),
+      },
+    }));
+    const callEligible = eligibleRows.filter(
+      ({ conversation }) =>
+        conversation.type === "direct" || conversation.type === "group",
     );
-  res.json(
-    visibleRows.sort(
+    const callFilters = callEligible.map(({ conversation, since }) => ({
+      conversation: conversation._id,
+      $or: [
+        { caller: req.user._id },
+        { recipient: req.user._id },
+        { participants: req.user._id },
+      ],
+      ...(since && { createdAt: { $gt: since } }),
+    }));
+
+    const [lastMsgGroups, unreadGroups, lastCallGroups] = await Promise.all([
+      Message.aggregate([
+        { $match: { $or: lastMsgFilters } },
+        { $sort: { _id: -1 } },
+        { $group: { _id: "$conversation", doc: { $first: "$$ROOT" } } },
+      ]),
+      Message.aggregate([
+        { $match: { $or: unreadFilters } },
+        { $group: { _id: "$conversation", count: { $sum: 1 } } },
+      ]),
+      callFilters.length
+        ? Call.aggregate([
+            { $match: { $or: callFilters } },
+            { $sort: { _id: -1 } },
+            { $group: { _id: "$conversation", doc: { $first: "$$ROOT" } } },
+          ])
+        : [],
+    ]);
+
+    const lastMsgByConv = new Map(
+      lastMsgGroups.map((g) => [String(g._id), g.doc]),
+    );
+    const unreadByConv = new Map(
+      unreadGroups.map((g) => [String(g._id), g.count]),
+    );
+    const lastCallByConv = new Map(
+      lastCallGroups.map((g) => [String(g._id), g.doc]),
+    );
+    const memberCountMap = new Map(
+      groupCounts.map((item) => [String(item._id), item.count]),
+    );
+
+    const visibleRows = eligibleRows.map(
+      ({ member, conversation, peer, isConnected, canMessage }) => {
+        const cid = conversation.id;
+        return {
+          ...conversation.toObject(),
+          peer,
+          connected: isConnected,
+          canMessage,
+          settings: {
+            pinned: member.pinned,
+            archived: member.archived,
+            muted: member.muted,
+            unread: member.unread,
+            role: member.role,
+          },
+          last: lastMsgByConv.get(cid) || null,
+          lastCall: lastCallByConv.get(cid) || null,
+          unreadCount: unreadByConv.get(cid) || 0,
+          ...(conversation.type === "group" && {
+            activeCall: activeGroupCalls.get(cid) || null,
+            memberCount: memberCountMap.get(cid) || 0,
+          }),
+        };
+      },
+    );
+
+    const previews = await presentMessages(
+      visibleRows.map((row) => row.last).filter(Boolean),
+      viewerId,
+    );
+    const previewById = new Map(previews.map((row) => [String(row._id), row]));
+    for (const row of visibleRows) {
+      if (row.last) row.last = previewById.get(String(row.last._id)) || row.last;
+    }
+
+    const activity = (row) =>
+      Math.max(
+        new Date(row.last?.createdAt || row.createdAt),
+        new Date(row.lastCall?.createdAt || row.createdAt),
+      );
+    return visibleRows.sort(
       (a, b) =>
         Number(Boolean(b.settings.pinned)) -
           Number(Boolean(a.settings.pinned)) || activity(b) - activity(a),
-    ),
-  );
+    );
+  });
+  res.json(payload);
 });
 chatRouter.post("/direct", async (req, res) =>
   res.json(
@@ -939,6 +1101,7 @@ chatRouter.delete("/:id/members/:user", async (req, res) => {
     const row = await presentMessage(notice, req.user.id);
     delete row.receipts;
     await broadcastConversation(conversation.id, "message", row);
+  invalidateConversationCaches(Member, conversation.id).catch(() => {});
   }
   emitUser(target, "conversation", conversation.id);
   await broadcastConversation(conversation.id, "conversation", conversation.id);
@@ -1154,6 +1317,7 @@ chatRouter.post("/:id/read", async (req, res) => {
       { $max: { readAt: latest }, $set: { unread: false } },
     ),
     recordReceipts(req.user, rows, true),
+    invalidateConversationCaches(Member, req.params.id),
   ]);
   res.json({ success: true });
 });
@@ -1214,5 +1378,6 @@ chatRouter.patch("/messages/:id", async (req, res) => {
   const row = await presentMessage(updated, req.user.id);
   delete row.receipts;
   await broadcastConversation(message.conversation, "message:update", row);
+  invalidateConversationCaches(Member, message.conversation).catch(() => {});
   res.json(row);
 });

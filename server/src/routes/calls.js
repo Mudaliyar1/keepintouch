@@ -1,9 +1,9 @@
 import express from "express";
 import crypto from "node:crypto";
 import { z } from "zod";
-import { Call, Conversation, Member, Setting, User } from "../models.js";
+import { Block, Call, Connection, Conversation, Member, Setting, User } from "../models.js";
 import { env } from "../config.js";
-import { fail, objectId } from "../security.js";
+import { fail, objectId, publicUser } from "../security.js";
 import {
   allowed,
   blocked,
@@ -18,6 +18,12 @@ import {
   requireMember,
   visibleUser,
 } from "../services/social.js";
+import {
+  cacheWrap,
+  callsCacheKey,
+  invalidateUserCalls,
+  invalidateUserConversations,
+} from "../services/cache.js";
 
 export const callRouter = express.Router();
 const RING_MS = 40_000;
@@ -206,6 +212,9 @@ async function end(call, status) {
   if (!row) return;
   emitCall(row, "call:end", row);
   emitCall(row, "call:history", row);
+  const pids = allParticipantIds(row);
+  invalidateUserCalls(pids).catch(() => {});
+  invalidateUserConversations(pids).catch(() => {});
   if (row.group && row.conversation) {
     broadcastConversation(row.conversation, "conversation", row.conversation).catch(() => {});
   }
@@ -436,33 +445,124 @@ callRouter.get("/ice", (req, res) => {
 });
 
 callRouter.get("/", async (req, res) => {
-  const rows = await Call.find({
-    $or: [
-      { caller: req.user.id },
-      { recipient: req.user.id },
-      { participants: req.user.id },
-    ],
-  })
-    .sort({ createdAt: -1 })
-    .limit(100);
-  res.json(
+  const viewerId = req.user.id;
+  const payload = await cacheWrap(callsCacheKey(viewerId), 20, async () => {
+    const rows = await Call.find({
+      $or: [
+        { caller: viewerId },
+        { recipient: viewerId },
+        { participants: viewerId },
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    if (!rows.length) return [];
+
+    const allUserIds = new Set();
+    const peerIds = new Set();
+    const groupConvIds = new Set();
+    const peerIdByCall = new Map();
+
+    for (const row of rows) {
+      const cid = String(row._id);
+      for (const uid of allParticipantIds(row)) allUserIds.add(uid);
+      if (row.group && row.conversation) groupConvIds.add(String(row.conversation));
+      const peerId =
+        String(row.caller) === viewerId
+          ? row.recipient || row.participants?.find((id) => String(id) !== viewerId)
+          : row.caller;
+      if (peerId) {
+        const pidStr = String(peerId);
+        peerIds.add(pidStr);
+        allUserIds.add(pidStr);
+        peerIdByCall.set(cid, pidStr);
+      }
+    }
+
+    const [usersLoaded, groupConvs, myBlocks, myConnections] = await Promise.all([
+      allUserIds.size ? User.find({ _id: { $in: [...allUserIds] } }) : [],
+      groupConvIds.size
+        ? Conversation.find({ _id: { $in: [...groupConvIds] } }).select("name").lean()
+        : [],
+      Block.find({ $or: [{ owner: viewerId }, { target: viewerId }] }).lean(),
+      Connection.find({ users: viewerId, state: "accepted" }).lean(),
+    ]);
+
+    const userById = new Map(usersLoaded.map((u) => [u.id, u]));
+    const convNameById = new Map(groupConvs.map((c) => [String(c._id), c.name]));
+    const blockedIds = new Set();
+    for (const b of myBlocks) {
+      if (String(b.owner) !== viewerId) blockedIds.add(String(b.owner));
+      if (String(b.target) !== viewerId) blockedIds.add(String(b.target));
+    }
+    const connectedIds = new Set();
+    for (const c of myConnections) {
+      for (const uid of c.users || []) {
+        if (String(uid) !== viewerId) connectedIds.add(String(uid));
+      }
+    }
+
+    const peerById = new Map();
+    const onlineSet = new Set();
+    const onlineCandidates = [...peerIds].filter((pid) => {
+      const target = userById.get(pid);
+      if (!target || target.status !== "active" || !target.emailVerified || blockedIds.has(pid)) {
+        return false;
+      }
+      const priv = target.privacy?.online || "connections";
+      return priv === "everyone" || (priv === "connections" && connectedIds.has(pid)) || pid === viewerId;
+    });
     await Promise.all(
-      rows.map(async (row) => {
-        const peerId =
-          String(row.caller) === req.user.id
-            ? row.recipient || row.participants?.find((id) => String(id) !== req.user.id)
-            : row.caller;
-        const decorated = await decorateCall(row);
-        return {
-          ...decorated,
-          direction: String(row.caller) === req.user.id ? "outgoing" : "incoming",
-          peer: peerId
-            ? await visibleUser(req.user.id, await User.findById(peerId))
-            : null,
-        };
+      onlineCandidates.map(async (pid) => {
+        if (await isUserOnlineAnywhere(pid)) onlineSet.add(pid);
       }),
-    ),
-  );
+    );
+
+    for (const pid of peerIds) {
+      const target = userById.get(pid);
+      if (!target || target.status !== "active" || !target.emailVerified || blockedIds.has(pid)) {
+        continue;
+      }
+      const isConn = connectedIds.has(pid) || pid === viewerId;
+      const can = (key) =>
+        target.privacy[key] === "everyone" ||
+        (target.privacy[key] === "connections" && isConn) ||
+        pid === viewerId;
+      peerById.set(pid, {
+        ...publicUser(target),
+        ...(can("avatar") && { avatar: target.avatar }),
+        ...(can("about") && { about: target.about }),
+        ...(can("lastSeen") && { lastSeen: target.lastSeen }),
+        ...(can("online")
+          ? { availability: target.availability, online: onlineSet.has(pid) }
+          : {}),
+      });
+    }
+
+    return rows.map((row) => {
+      const cid = String(row._id);
+      const ids = allParticipantIds(row);
+      const state = resolveCallState(row);
+      const participantProfiles = ids
+        .map((uid) => userById.get(uid))
+        .filter(Boolean)
+        .map((u) => ({ _id: u._id, name: u.name, avatar: u.avatar }));
+      const convName = row.group && row.conversation ? convNameById.get(String(row.conversation)) : null;
+      const pid = peerIdByCall.get(cid);
+      return {
+        ...row,
+        participants: ids,
+        joined: (row.joined || []).map(String),
+        ringing: [...state.ringing],
+        participantProfiles,
+        ...(convName ? { conversationName: convName } : {}),
+        direction: String(row.caller) === viewerId ? "outgoing" : "incoming",
+        peer: pid ? peerById.get(pid) || null : null,
+      };
+    });
+  });
+  res.json(payload);
 });
 
 callRouter.get("/active", async (req, res) => {

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Keep in Touch</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #110b09;
+        color: #fff3d1;
+        font-family: system-ui, -apple-system, sans-serif;
+        padding: 24px;
+        text-align: center;
+      }
+      .card {
+        max-width: 340px;
+      }
+      h1 {
+        font-size: 22px;
+        margin: 0 0 10px;
+      }
+      p {
+        color: #c8bdb4;
+        font-size: 14px;
+        line-height: 1.5;
+        margin: 0 0 20px;
+      }
+      button {
+        border: 0;
+        border-radius: 999px;
+        padding: 12px 24px;
+        background: #fff3d1;
+        color: #110b09;
+        font-size: 15px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>You’re offline</h1>
+      <p>Keep in Touch needs an internet connection to sync messages and calls.</p>
+      <button type="button" onclick="window.location.replace('/app/chats')">
+        Try again
+      </button>
+    </div>
+  </body>
+</html>

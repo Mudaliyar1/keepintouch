@@ -2,10 +2,11 @@ import { configureStore, createSlice } from "@reduxjs/toolkit";
 import { Capacitor } from "@capacitor/core";
 import axios from "axios";
 import { io } from "socket.io-client";
+import { clearUserCache } from "./services/localCache";
 
 const PWA_USER_KEY = "kit-pwa-user";
 const PWA_REFRESH_KEY = "kit-pwa-refresh";
-const FALLBACK_NATIVE_ORIGIN = "https://keepintouch-bpsn.onrender.com";
+const SERVER_ORIGIN_KEY = "kit-server-origin";
 
 export function isNativeAndroidApp() {
   if (typeof window === "undefined") return false;
@@ -67,14 +68,32 @@ function writeCachedPwaRefresh(refreshToken) {
   } catch {}
 }
 
-function syncNativeAuthStore(accessToken, refreshToken, userObj) {
+function normalizeOrigin(raw = "") {
+  const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+export function getApiOrigin() {
+  try {
+    const stored = normalizeOrigin(localStorage.getItem(SERVER_ORIGIN_KEY) || "");
+    if (stored) return stored;
+  } catch {}
+  return normalizeOrigin(
+    import.meta.env.VITE_SERVER_ORIGIN || import.meta.env.VITE_API_URL || "",
+  );
+}
+
+function syncNativeAuthStore(accessToken, refreshToken, userObj, explicitOrigin) {
   if (!isNativeAndroidApp()) return;
+  const originToSave = normalizeOrigin(explicitOrigin || getApiOrigin());
   try {
     window.Capacitor?.Plugins?.CallBridge?.saveAuth?.({
       ...(accessToken ? { accessToken } : {}),
       ...(refreshToken ? { refreshToken } : {}),
       ...(userObj ? { userJson: JSON.stringify(userObj) } : {}),
-      serverOrigin: API_ORIGIN || FALLBACK_NATIVE_ORIGIN,
+      ...(originToSave ? { serverOrigin: originToSave } : {}),
     }).catch(() => {});
   } catch {}
 }
@@ -84,6 +103,12 @@ export async function restoreNativeAuthIfNeeded() {
   try {
     const saved =
       await window.Capacitor?.Plugins?.CallBridge?.loadAuth?.();
+    if (saved?.serverOrigin) {
+      const normalized = normalizeOrigin(saved.serverOrigin);
+      if (normalized && !localStorage.getItem(SERVER_ORIGIN_KEY)) {
+        applyRuntimeServerOrigin(normalized, false);
+      }
+    }
     if (!saved?.refreshToken) return false;
     let parsedUser = null;
     if (saved.userJson) {
@@ -207,17 +232,10 @@ export const {
   removeLocalNotification,
 } = slice.actions;
 export const store = configureStore({ reducer: slice.reducer });
-const envApiOrigin = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
-const needsNativeOrigin =
-  isNativeAndroidApp() ||
-  (typeof window !== "undefined" &&
-    window.location?.hostname === "localhost" &&
-    window.location?.protocol === "https:");
-export const API_ORIGIN =
-  envApiOrigin || (needsNativeOrigin ? FALLBACK_NATIVE_ORIGIN : "");
-const SOCKET_ORIGIN = (
-  import.meta.env.VITE_SOCKET_URL || API_ORIGIN
-).replace(/\/+$/, "");
+export const API_ORIGIN = getApiOrigin();
+const SOCKET_ORIGIN = normalizeOrigin(
+  import.meta.env.VITE_SOCKET_URL || API_ORIGIN,
+);
 export const api = axios.create({
   baseURL: `${API_ORIGIN}/api`,
   withCredentials: true,
@@ -227,6 +245,35 @@ export const socket = io(SOCKET_ORIGIN || undefined, {
   transports: ["websocket", "polling"],
   auth: (cb) => cb({ token: store.getState().token }),
 });
+
+function applyRuntimeServerOrigin(nextOrigin, persist = true) {
+  const normalized = normalizeOrigin(nextOrigin);
+  if (persist) {
+    try {
+      if (normalized) localStorage.setItem(SERVER_ORIGIN_KEY, normalized);
+      else localStorage.removeItem(SERVER_ORIGIN_KEY);
+    } catch {}
+  }
+  const effective = normalized || normalizeOrigin(import.meta.env.VITE_SERVER_ORIGIN || import.meta.env.VITE_API_URL || "");
+  api.defaults.baseURL = `${effective}/api`;
+  const socketTarget = effective || (typeof window !== "undefined" ? window.location.origin : "");
+  if (socket.io && socketTarget && socket.io.uri !== socketTarget) {
+    const wasConnected = socket.connected;
+    socket.disconnect();
+    socket.io.uri = socketTarget;
+    if (wasConnected && store.getState().token) socket.connect();
+  }
+  if (isNativeAndroidApp() && effective) {
+    window.Capacitor?.Plugins?.CallBridge?.setServerOrigin?.({
+      origin: effective,
+    }).catch(() => {});
+  }
+  return effective;
+}
+
+export function setServerOrigin(nextOrigin) {
+  return applyRuntimeServerOrigin(nextOrigin, true);
+}
 
 let refreshPromise;
 let lastRefreshed = 0;
@@ -324,10 +371,12 @@ export function emit(event, data) {
   });
 }
 export function clearSession() {
+  const prevUid = store.getState().user?._id;
   socket.disconnect();
   sessionStorage.removeItem("kit-invite");
   writeCachedPwaUser(null);
   writeCachedPwaRefresh(null);
+  if (prevUid) clearUserCache(prevUid).catch(() => {});
   if (isNativeAndroidApp()) {
     window.Capacitor?.Plugins?.CallBridge?.clearAuth?.().catch(() => {});
   }

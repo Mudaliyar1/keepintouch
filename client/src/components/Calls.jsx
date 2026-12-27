@@ -360,13 +360,13 @@ export function CallsProvider({ children }) {
         .catch(() => {});
     };
     enforceRoute();
-    const t1 = setTimeout(enforceRoute, 400);
-    const t2 = setTimeout(enforceRoute, 1200);
+    const t1 = setTimeout(enforceRoute, 300);
+    const t2 = setTimeout(enforceRoute, 900);
     return () => {
       clearTimeout(t1);
       clearTimeout(t2);
     };
-  }, [call?._id, call?.status, call?.type, call?.otherDevice, stream]);
+  }, [call?._id, call?.status, call?.type, call?.otherDevice, stream, remoteStream, remoteTrackTick, minimized]);
   const remoteAudioRef = useRef(null);
   const remoteAudioRefs = useRef({});
   const selectedOutputIdRef = useRef("");
@@ -787,10 +787,19 @@ export function CallsProvider({ children }) {
     setSwitchingMode(true);
     try {
       if (wantsEnable) {
-        // Acquire camera and negotiate sendrecv video across all active peers
+        // Acquire HD camera and negotiate sendrecv video across all active peers
         const videoStream = await acquireMedia({
-          video: { facingMode: facingModeRef.current || "user" },
-        });
+          video: {
+            facingMode: facingModeRef.current || "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, max: 30 },
+          },
+        }).catch(() =>
+          acquireMedia({
+            video: { facingMode: facingModeRef.current || "user" },
+          }),
+        );
         const newTrack = videoStream.getVideoTracks()[0];
         if (!newTrack) throw new Error("No camera track available.");
 
@@ -820,14 +829,23 @@ export function CallsProvider({ children }) {
             const sender =
               videoTransceiver?.sender ||
               conn.getSenders().find((s) => s.track?.kind === "video");
+            let activeSender = sender;
             if (videoTransceiver) {
               videoTransceiver.direction = "sendrecv";
               await videoTransceiver.sender.replaceTrack(newTrack);
+              try {
+                videoTransceiver.sender.setStreams?.(localStream);
+              } catch {}
+              activeSender = videoTransceiver.sender;
             } else if (sender) {
               await sender.replaceTrack(newTrack);
+              try {
+                sender.setStreams?.(localStream);
+              } catch {}
             } else {
-              conn.addTrack(newTrack, localStream);
+              activeSender = conn.addTrack(newTrack, localStream);
             }
+            await tuneVideoSender(activeSender, false);
             if (conn.signalingState === "have-local-offer") {
               try {
                 await conn.setLocalDescription({ type: "rollback" });
@@ -907,6 +925,51 @@ export function CallsProvider({ children }) {
       setSwitchingMode(false);
     }
   }
+  async function tuneVideoSender(sender, isScreen = false) {
+    if (!sender?.getParameters || !sender?.setParameters) return;
+    try {
+      const params = sender.getParameters() || {};
+      if (!Array.isArray(params.encodings) || !params.encodings.length) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = isScreen ? 2_500_000 : 1_500_000;
+      params.encodings[0].maxFramerate = isScreen ? 24 : 30;
+      params.degradationPreference = isScreen
+        ? "maintain-resolution"
+        : "balanced";
+      await sender.setParameters(params);
+    } catch {}
+  }
+
+  function syncConnectionReceivers(conn, targetPeerId = "") {
+    if (!conn?.getReceivers) return;
+    const bump = () => setRemoteTrackTick((t) => t + 1);
+    const activeTracks = [];
+    for (const r of conn.getReceivers()) {
+      const track = r?.track;
+      if (!track || track.readyState !== "live") continue;
+      if (!track.__kitSynced) {
+        track.__kitSynced = true;
+        track.addEventListener?.("unmute", () => {
+          syncConnectionReceivers(conn, targetPeerId);
+        });
+        track.addEventListener?.("ended", bump);
+      }
+      activeTracks.push(track);
+    }
+    if (!activeTracks.length) return;
+    const nextStream = new MediaStream(activeTracks);
+    if (targetPeerId) {
+      remoteStreamsRef.current.set(targetPeerId, nextStream);
+      syncRemotePeersState();
+    }
+    if (!targetPeerId || remoteStreamsRef.current.size <= 1) {
+      remote.current = nextStream;
+      setRemoteStream(nextStream);
+    }
+    bump();
+  }
+
   async function replaceCallAudioTrack(nextTrack) {
     const active = current.current;
     const peerEntries = [...peersRef.current.entries()].filter(
@@ -934,6 +997,14 @@ export function CallsProvider({ children }) {
     if (ctx.state === "suspended") await ctx.resume().catch(() => {});
     const dest = ctx.createMediaStreamDestination();
 
+    const keepOsc = ctx.createOscillator();
+    const keepGain = ctx.createGain();
+    keepOsc.frequency.value = 20;
+    keepGain.gain.value = 0.00001;
+    keepOsc.connect(keepGain);
+    keepGain.connect(dest);
+    keepOsc.start();
+
     const micTrack =
       prevMicTrackRef.current ||
       local.current?.getAudioTracks().find((t) => t.readyState === "live") ||
@@ -946,13 +1017,19 @@ export function CallsProvider({ children }) {
     const shareSource = ctx.createMediaStreamSource(
       new MediaStream([extraAudioTrack]),
     );
-    shareSource.connect(dest);
+    const shareGain = ctx.createGain();
+    shareGain.gain.value = 1.35;
+    shareSource.connect(shareGain);
+    shareGain.connect(dest);
 
     const mixedTrack = dest.stream.getAudioTracks()[0];
     if (mixedTrack) {
       await replaceCallAudioTrack(mixedTrack);
     }
     return async () => {
+      try {
+        keepOsc.stop();
+      } catch {}
       const origMic = prevMicTrackRef.current;
       prevMicTrackRef.current = null;
       if (origMic && origMic.readyState === "live") {
@@ -1083,13 +1160,28 @@ export function CallsProvider({ children }) {
     let audioHandle = null;
     let stopHandle = null;
     let pcmCtx = null;
+    let keepOsc = null;
+    let shareGain = null;
     let nextAudioAt = 0;
 
     if (withAudio && window.AudioContext) {
       try {
-        pcmCtx = new AudioContext({ sampleRate: 16000 });
+        pcmCtx = new AudioContext();
         if (pcmCtx.state === "suspended") await pcmCtx.resume().catch(() => {});
         const dest = pcmCtx.createMediaStreamDestination();
+
+        keepOsc = pcmCtx.createOscillator();
+        const keepGain = pcmCtx.createGain();
+        keepOsc.frequency.value = 20;
+        keepGain.gain.value = 0.00001;
+        keepOsc.connect(keepGain);
+        keepGain.connect(dest);
+        keepOsc.start();
+
+        shareGain = pcmCtx.createGain();
+        shareGain.gain.value = 1.4;
+        shareGain.connect(dest);
+
         const micTrack =
           prevMicTrackRef.current ||
           local.current?.getAudioTracks().find((t) => t.readyState === "live") ||
@@ -1113,10 +1205,13 @@ export function CallsProvider({ children }) {
         audioHandle = await plugin.addListener("screenAudio", (payload) => {
           if (!active || !pcmCtx || !payload?.pcm16) return;
           try {
+            if (pcmCtx.state === "suspended") {
+              pcmCtx.resume().catch(() => {});
+            }
             const bin = atob(payload.pcm16);
             const sampleCount = Math.floor(bin.length / 2);
             if (!sampleCount) return;
-            const rate = Number(payload.sampleRate || 16000);
+            const rate = Number(payload.sampleRate || 22050);
             const buf = pcmCtx.createBuffer(1, sampleCount, rate);
             const channel = buf.getChannelData(0);
             for (let i = 0; i < sampleCount; i++) {
@@ -1128,10 +1223,10 @@ export function CallsProvider({ children }) {
             }
             const src = pcmCtx.createBufferSource();
             src.buffer = buf;
-            src.connect(dest);
+            src.connect(shareGain || dest);
             const now = pcmCtx.currentTime;
-            if (nextAudioAt < now || nextAudioAt - now > 0.4) {
-              nextAudioAt = now + 0.02;
+            if (nextAudioAt < now || nextAudioAt - now > 0.35) {
+              nextAudioAt = now + 0.025;
             }
             src.start(nextAudioAt);
             nextAudioAt += buf.duration;
@@ -1143,20 +1238,44 @@ export function CallsProvider({ children }) {
       }
     }
 
+    const canCreateBitmap = typeof window.createImageBitmap === "function";
     const drawFrame = (dataUrl, w, h) => {
       if (!active || !dataUrl || drawing) return;
       drawing = true;
-      const img = new Image();
-      img.onload = () => {
+      const paint = (source, sw, sh) => {
         if (active) {
-          const nextW = w || img.naturalWidth || 720;
-          const nextH = h || img.naturalHeight || 1280;
+          const nextW = w || sw || 720;
+          const nextH = h || sh || 1280;
           if (canvas.width !== nextW || canvas.height !== nextH) {
             canvas.width = nextW;
             canvas.height = nextH;
           }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
         }
+      };
+      if (canCreateBitmap) {
+        const commaIdx = dataUrl.indexOf(",");
+        const rawB64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        try {
+          const bin = atob(rawB64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          window
+            .createImageBitmap(new Blob([bytes], { type: "image/jpeg" }))
+            .then((bmp) => {
+              paint(bmp, bmp.width, bmp.height);
+              bmp.close?.();
+            })
+            .catch(() => {})
+            .finally(() => {
+              drawing = false;
+            });
+          return;
+        } catch {}
+      }
+      const img = new Image();
+      img.onload = () => {
+        paint(img, img.naturalWidth, img.naturalHeight);
         drawing = false;
       };
       img.onerror = () => {
@@ -1180,6 +1299,10 @@ export function CallsProvider({ children }) {
       frameHandle = null;
       audioHandle = null;
       stopHandle = null;
+      try {
+        keepOsc?.stop?.();
+      } catch {}
+      keepOsc = null;
       if (pcmCtx) {
         pcmCtx.close().catch(() => {});
         pcmCtx = null;
@@ -1250,15 +1373,26 @@ export function CallsProvider({ children }) {
       } else {
         try {
           display = await navigator.mediaDevices.getDisplayMedia({
-            video: { cursor: "always" },
-            audio: Boolean(withAudio),
+            video: { cursor: "always", frameRate: { ideal: 24, max: 30 } },
+            audio: withAudio ? { suppressLocalAudioPlayback: false } : false,
+            ...(withAudio
+              ? { systemAudio: "include", selfBrowserSurface: "include" }
+              : {}),
           });
         } catch (firstErr) {
           if (firstErr?.name === "NotAllowedError") throw firstErr;
-          display = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: false,
-          });
+          try {
+            display = await navigator.mediaDevices.getDisplayMedia({
+              video: { cursor: "always" },
+              audio: Boolean(withAudio),
+            });
+          } catch (secondErr) {
+            if (secondErr?.name === "NotAllowedError") throw secondErr;
+            display = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: false,
+            });
+          }
         }
       }
       const track = display.getVideoTracks()[0];
@@ -1307,13 +1441,23 @@ export function CallsProvider({ children }) {
           );
           if (canHotReplace) {
             await videoSender.replaceTrack(track);
+            try {
+              videoSender.setStreams?.(local.current || display);
+            } catch {}
+            await tuneVideoSender(videoSender, true);
           } else {
+            let activeSender = null;
             if (videoTransceiver) {
               videoTransceiver.direction = "sendrecv";
               await videoTransceiver.sender.replaceTrack(track);
+              try {
+                videoTransceiver.sender.setStreams?.(local.current || display);
+              } catch {}
+              activeSender = videoTransceiver.sender;
             } else {
-              conn.addTrack(track, local.current || display);
+              activeSender = conn.addTrack(track, local.current || display);
             }
+            await tuneVideoSender(activeSender, true);
             if (conn.signalingState === "have-local-offer") {
               try {
                 await conn.setLocalDescription({ type: "rollback" });
@@ -1332,12 +1476,18 @@ export function CallsProvider({ children }) {
         }
       }
 
+      let hasSharedAudio = hasNativeBridge && Boolean(withAudio);
       if (!hasNativeBridge && withAudio) {
         const displayAudio = display.getAudioTracks()[0];
         if (displayAudio) {
+          hasSharedAudio = true;
           screenAudioCleanupRef.current = await mixExtraAudioWithMic(
             displayAudio,
           ).catch(() => null);
+        } else {
+          store.dispatch(
+            toast("Screen shared without audio — check 'Also share audio' in picker"),
+          );
         }
       }
       track.onended = () => {
@@ -1352,7 +1502,9 @@ export function CallsProvider({ children }) {
       emit("call:media-state", { id: active._id, screen: true }).catch(
         () => {},
       );
-      store.dispatch(toast(withAudio ? "Sharing screen & audio" : "Sharing your screen"));
+      if (hasSharedAudio || !withAudio) {
+        store.dispatch(toast(withAudio ? "Sharing screen & audio" : "Sharing your screen"));
+      }
     } catch (err) {
       if (
         err?.name === "NotAllowedError" ||
@@ -1574,8 +1726,18 @@ export function CallsProvider({ children }) {
       try {
         captured = await acquireMedia({
           audio: true,
-          video: { facingMode: "user" },
-        });
+          video: {
+            facingMode: "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, max: 30 },
+          },
+        }).catch(() =>
+          acquireMedia({
+            audio: true,
+            video: { facingMode: "user" },
+          }),
+        );
       } catch (err) {
         if (
           ![
@@ -1694,7 +1856,10 @@ export function CallsProvider({ children }) {
 
     for (const track of local.current?.getTracks() || []) {
       try {
-        connection.addTrack(track, local.current);
+        const addedSender = connection.addTrack(track, local.current);
+        if (track.kind === "video") {
+          tuneVideoSender(addedSender, false);
+        }
       } catch {}
     }
     if (screenTrackRef.current?.readyState === "live") {
@@ -1712,11 +1877,16 @@ export function CallsProvider({ children }) {
         if (sender) {
           if (videoTransceiver) videoTransceiver.direction = "sendrecv";
           sender.replaceTrack(screenTrackRef.current).catch(() => {});
+          try {
+            sender.setStreams?.(local.current || screenStreamRef.current);
+          } catch {}
+          tuneVideoSender(sender, true);
         } else {
-          connection.addTrack(
+          const added = connection.addTrack(
             screenTrackRef.current,
             local.current || screenStreamRef.current,
           );
+          tuneVideoSender(added, true);
         }
       } catch {}
     }
@@ -2339,8 +2509,31 @@ export function CallsProvider({ children }) {
             connection = await peer(id, targetPeerId);
           }
         }
-        await connection.setRemoteDescription(signal);
+        try {
+          await connection.setRemoteDescription(signal);
+        } catch (sdpErr) {
+          const msg = String(sdpErr?.message || sdpErr || "");
+          if (
+            !/m-lines|order of|InvalidAccessError|InvalidStateError|OperationError/i.test(
+              msg,
+            )
+          ) {
+            throw sdpErr;
+          }
+          if (targetPeerId) {
+            try {
+              connection.close();
+            } catch {}
+            peersRef.current.delete(targetPeerId);
+            connection = await peer(id, targetPeerId);
+          } else {
+            resetPeer();
+            connection = await peer(id, targetPeerId);
+          }
+          await connection.setRemoteDescription(signal);
+        }
         await flush(connection, targetPeerId);
+        syncConnectionReceivers(connection, targetPeerId);
         const answer = await connection.createAnswer();
         await connection.setLocalDescription(answer);
         await emit("call:answer", {
@@ -2378,7 +2571,18 @@ export function CallsProvider({ children }) {
       try {
         await connection.setRemoteDescription(signal);
         await flush(connection, targetPeerId);
+        syncConnectionReceivers(connection, targetPeerId);
       } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (
+          /m-lines|order of|InvalidAccessError|InvalidStateError|OperationError/i.test(
+            msg,
+          ) &&
+          current.current?._id === id
+        ) {
+          renegotiatePeer(current.current, false).catch(() => {});
+          return;
+        }
         if (!targetPeerId && pc.current === connection && current.current?._id === id) {
           showError(err);
           end();
@@ -3055,12 +3259,23 @@ export function CallsProvider({ children }) {
         await new Promise((resolve) => setTimeout(resolve, 60));
       }
 
+      const hdExtras = {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30, max: 30 },
+      };
       const attempts = [
+        { constraint: { facingMode: { exact: nextMode }, ...hdExtras }, facing: nextMode },
+        ...otherDevices.map((d) => ({
+          constraint: { deviceId: { exact: d.deviceId }, ...hdExtras },
+          facing: nextMode,
+        })),
         { constraint: { facingMode: { exact: nextMode } }, facing: nextMode },
         ...otherDevices.map((d) => ({
           constraint: { deviceId: { exact: d.deviceId } },
           facing: nextMode,
         })),
+        { constraint: { facingMode: { ideal: nextMode }, ...hdExtras }, facing: nextMode },
         { constraint: { facingMode: { ideal: nextMode } }, facing: nextMode },
       ];
 
@@ -3116,7 +3331,10 @@ export function CallsProvider({ children }) {
           const videoSender = conn
             .getSenders()
             .find((s) => s.track?.kind === "video" || s.track === oldTrack);
-          if (videoSender) await videoSender.replaceTrack(newVideoTrack);
+          if (videoSender) {
+            await videoSender.replaceTrack(newVideoTrack);
+            await tuneVideoSender(videoSender, false);
+          }
         } catch {}
       }
       setStream(new MediaStream(streamNow.getTracks()));

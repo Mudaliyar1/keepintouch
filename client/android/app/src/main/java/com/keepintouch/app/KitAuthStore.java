@@ -24,7 +24,7 @@ public final class KitAuthStore {
     private static final String KEY_PENDING_CALL_ID = "pending_call_id";
     private static final String KEY_PENDING_CALL_LINK = "pending_call_link";
     private static final String KEY_PENDING_CALL_AT = "pending_call_at";
-    public static final String DEFAULT_ORIGIN = "https://keepintouch-bpsn.onrender.com";
+    public static final String DEFAULT_ORIGIN = BuildConfig.DEFAULT_SERVER_ORIGIN != null ? BuildConfig.DEFAULT_SERVER_ORIGIN : "";
 
     private KitAuthStore() {}
 
@@ -76,7 +76,18 @@ public final class KitAuthStore {
 
     public static String getOrigin(Context ctx) {
         String saved = prefs(ctx).getString(KEY_ORIGIN, "");
-        return (saved != null && saved.startsWith("https://")) ? saved : DEFAULT_ORIGIN;
+        if (saved != null && (saved.startsWith("https://") || saved.startsWith("http://"))) {
+            return saved;
+        }
+        return DEFAULT_ORIGIN != null ? DEFAULT_ORIGIN : "";
+    }
+
+    public static synchronized void setOrigin(Context ctx, String origin) {
+        String clean = origin != null ? origin.trim().replaceAll("/+$", "") : "";
+        SharedPreferences.Editor ed = prefs(ctx).edit();
+        if (clean.isEmpty()) ed.remove(KEY_ORIGIN);
+        else ed.putString(KEY_ORIGIN, clean);
+        ed.apply();
     }
 
     public static boolean hasSession(Context ctx) {
@@ -159,6 +170,7 @@ public final class KitAuthStore {
         String refreshToken = getRefreshToken(ctx);
         if (refreshToken == null || refreshToken.isEmpty()) return 401;
         String origin = getOrigin(ctx);
+        if (origin == null || origin.isEmpty()) return -1;
         HttpURLConnection conn = null;
         try {
             URL url = new URL(origin + "/api/auth/refresh");
@@ -209,6 +221,8 @@ public final class KitAuthStore {
     }
 
     public static void postWithAuth(Context ctx, String path, JSONObject payload) {
+        String origin = getOrigin(ctx);
+        if (origin == null || origin.isEmpty()) return;
         String token = getAccessToken(ctx);
         if (token == null || token.isEmpty()) {
             if (refreshTokenBlocking(ctx) == 200) token = getAccessToken(ctx);
@@ -217,7 +231,7 @@ public final class KitAuthStore {
         for (int attempt = 0; attempt < 2; attempt++) {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL(getOrigin(ctx) + path);
+                URL url = new URL(origin + path);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(10000);

@@ -19,9 +19,7 @@ export async function getApkBuildLabel() {
     const info =
       await window.Capacitor?.Plugins?.CallBridge?.getAppInfo?.();
     if (info?.versionName) {
-      return info.otaVersion
-        ? `${info.versionName} (OTA ${info.otaVersion.slice(0, 7)})`
-        : String(info.versionName);
+      return String(info.versionName);
     }
   } catch {}
   return appVersion;
@@ -31,15 +29,10 @@ export async function checkAppUpdate() {
   if (isNativeAndroidApp()) {
     const bridge = window.Capacitor?.Plugins?.CallBridge;
     try {
-      const [info, otaRes, apkMeta] = await Promise.all([
+      const [info, apkMeta] = await Promise.all([
         bridge?.getAppInfo?.().catch(() => null),
-        bridge?.checkWebUpdate?.().catch(() => null),
         request("get", "/public/apk?meta=1").catch(() => null),
       ]);
-      if (otaRes?.updated) {
-        pendingNativeUpdate = { kind: "ota", version: otaRes.version };
-        return "ready";
-      }
       const installedCode = Number(info?.versionCode || 0);
       const remoteCode = Number(apkMeta?.versionCode || 0);
       if (apkMeta?.ready && remoteCode > installedCode && remoteCode > 0) {
@@ -89,19 +82,10 @@ export async function applyAppUpdate() {
     if (!pendingNativeUpdate) {
       await checkAppUpdate();
     }
-    if (pendingNativeUpdate?.kind === "ota") {
-      const res = await bridge.applyWebUpdate?.();
-      pendingNativeUpdate = null;
-      return Boolean(res?.applied);
-    }
     if (pendingNativeUpdate?.kind === "apk") {
-      const url = pendingNativeUpdate.url;
-      const res = await bridge.downloadAndInstallApk?.({ url });
-      if (res?.needsInstallPermission) return "needs-permission";
+      await bridge.openUpdatePage?.({ url: pendingNativeUpdate.url });
       return true;
     }
-    const otaRes = await bridge.applyWebUpdate?.().catch(() => null);
-    if (otaRes?.applied) return true;
     return false;
   }
 

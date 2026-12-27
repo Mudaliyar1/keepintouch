@@ -1,10 +1,15 @@
 import { useEffect, useCallback, useRef, useState } from "react";
+import { useSelector } from "react-redux";
 import { request, errorText, showError } from "../store";
+import { readCachedValue, writeCachedValue } from "../services/localCache";
+
 export function useData(url, initial = []) {
+  const userId = useSelector((state) => state.user?._id || "");
   const [data, setData] = useState(initial);
   const [loading, setLoading] = useState(Boolean(url));
   const [error, setError] = useState("");
   const active = useRef(null);
+
   const reload = useCallback(() => {
     if (!url) return;
     if (active.current?.url !== url) active.current = { url, loaded: false };
@@ -23,8 +28,11 @@ export function useData(url, initial = []) {
           setData(result);
           setError("");
           state.loaded = true;
+          if (userId) writeCachedValue(userId, `data:${url}`, result);
         } catch (err) {
-          if (active.current === state) setError(errorText(err));
+          if (active.current === state && !state.loaded) {
+            setError(errorText(err));
+          }
         } finally {
           if (active.current === state) setLoading(false);
         }
@@ -33,19 +41,43 @@ export function useData(url, initial = []) {
       state.pending = null;
     });
     return state.pending;
-  }, [url]);
+  }, [url, userId]);
+
   useEffect(() => {
-    if (url) reload();
-    else {
+    let cancelled = false;
+    if (!url) {
       active.current = null;
       setLoading(false);
+      return () => {
+        cancelled = true;
+      };
     }
+    if (userId) {
+      readCachedValue(userId, `data:${url}`).then((cached) => {
+        if (
+          cancelled ||
+          cached === null ||
+          cached === undefined ||
+          active.current?.url !== url ||
+          active.current?.loaded
+        ) {
+          return;
+        }
+        setData(cached);
+        setLoading(false);
+        if (active.current) active.current.loaded = true;
+      });
+    }
+    reload();
     return () => {
+      cancelled = true;
       active.current = null;
     };
-  }, [reload, url]);
+  }, [reload, url, userId]);
+
   return { data, setData, loading, error, reload };
 }
+
 export async function action(method, url, data, reload) {
   try {
     const result = await request(method, url, data);

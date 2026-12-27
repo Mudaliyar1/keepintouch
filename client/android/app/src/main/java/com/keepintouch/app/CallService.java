@@ -122,8 +122,22 @@ public class CallService extends Service {
             } catch (Exception ignored) {}
         }
 
+        if (intent == null && !callActive) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         acquireWakeLock();
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Keep ongoing call foreground service and audio/camera wake lock alive across task swipe
+        if (callActive) {
+            acquireWakeLock();
+        } else {
+            stopSelf();
+        }
     }
 
     private void ensureChannel() {

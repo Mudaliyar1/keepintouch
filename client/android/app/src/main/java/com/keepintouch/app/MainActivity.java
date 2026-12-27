@@ -23,7 +23,6 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
-import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONObject;
@@ -51,11 +50,6 @@ public class MainActivity extends BridgeActivity {
             setTurnScreenOn(true);
         }
 
-        File activeOta = OtaManager.getActiveDirIfValid(this);
-        if (activeOta != null && getBridge() != null) {
-            getBridge().setServerBasePath(activeOta.getAbsolutePath());
-        }
-
         configureSystemBarsAndInsets();
         configureWebViewCookies();
         ensureStartupPermissions();
@@ -76,6 +70,18 @@ public class MainActivity extends BridgeActivity {
                     "(function(){if(typeof window.__kitHandleBack==='function'){return window.__kitHandleBack()||'minimize';}return 'minimize';})()",
                     value -> {
                         if ("\"handled\"".equals(value)) return;
+                        if (
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            (CallService.isVideoCallActive() || ScreenShareService.isActive())
+                        ) {
+                            try {
+                                PictureInPictureParams params = new PictureInPictureParams.Builder()
+                                    .setAspectRatio(new Rational(9, 16))
+                                    .build();
+                                enterPictureInPictureMode(params);
+                                return;
+                            } catch (Exception ignored) {}
+                        }
                         moveTaskToBack(true);
                     }
                 );
@@ -94,7 +100,6 @@ public class MainActivity extends BridgeActivity {
         if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
             KitBackgroundService.ensureRunning(this);
         }
-        checkOtaInBackground();
     }
 
     @Override
@@ -120,25 +125,6 @@ public class MainActivity extends BridgeActivity {
                 cm.setAcceptThirdPartyCookies(webView, true);
             }
         } catch (Throwable ignored) {}
-    }
-
-    private void checkOtaInBackground() {
-        new Thread(() -> {
-            JSONObject res = OtaManager.syncWebBundleBlocking(this);
-            if (res.optBoolean("updated", false)) {
-                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-                if (webView != null) {
-                    webView.post(() ->
-                        webView.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('kit-ota-ready',{detail:" +
-                            JSONObject.quote(res.optString("version", "")) +
-                            "}));",
-                            null
-                        )
-                    );
-                }
-            }
-        }, "KitOtaBg").start();
     }
 
     private void configureSystemBarsAndInsets() {
@@ -229,7 +215,10 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && CallService.isVideoCallActive()) {
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (CallService.isVideoCallActive() || ScreenShareService.isActive())
+        ) {
             try {
                 PictureInPictureParams params = new PictureInPictureParams.Builder()
                     .setAspectRatio(new Rational(9, 16))

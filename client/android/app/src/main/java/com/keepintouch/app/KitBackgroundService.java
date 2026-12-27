@@ -1,7 +1,6 @@
 package com.keepintouch.app;
 
 import android.Manifest;
-import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -19,7 +18,6 @@ import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
-import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import androidx.core.app.NotificationCompat;
@@ -150,30 +148,6 @@ public class KitBackgroundService extends Service {
         return START_STICKY;
     }
 
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        super.onTaskRemoved(rootIntent);
-        if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
-            try {
-                Intent restart = new Intent(this, KitServiceRestartReceiver.class);
-                PendingIntent pi = PendingIntent.getBroadcast(
-                    this,
-                    4119,
-                    restart,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                );
-                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-                if (am != null) {
-                    am.setAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        SystemClock.elapsedRealtime() + 1200L,
-                        pi
-                    );
-                }
-            } catch (Throwable ignored) {}
-        }
-    }
-
     private void registerNetworkWatcher() {
         if (networkCallback != null) return;
         try {
@@ -216,6 +190,14 @@ public class KitBackgroundService extends Service {
                 }
 
                 String origin = KitAuthStore.getOrigin(this);
+                if (origin == null || origin.isEmpty()) {
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException ie) {
+                        if (stopped) break;
+                    }
+                    continue;
+                }
                 URL url = new URL(origin + "/api/users/stream");
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 activeConn = conn;

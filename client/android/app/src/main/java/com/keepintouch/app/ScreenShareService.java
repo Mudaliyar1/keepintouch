@@ -47,12 +47,17 @@ public class ScreenShareService extends Service {
     private static final String CHANNEL_ID = "kit_screen_share";
     private static final int NOTIF_ID = 4107;
     private static final String ACTION_STOP = "com.keepintouch.app.STOP_SCREEN_SHARE";
-    private static final int AUDIO_SAMPLE_RATE = 16000;
+    private static final int AUDIO_SAMPLE_RATE = 22050;
 
     private static volatile int pendingResultCode = Activity.RESULT_CANCELED;
     private static volatile Intent pendingData = null;
     private static volatile boolean pendingAudio = false;
     private static volatile FrameListener listener = null;
+    private static volatile boolean serviceActive = false;
+
+    public static boolean isActive() {
+        return serviceActive;
+    }
 
     private MediaProjection mediaProjection;
     private VirtualDisplay virtualDisplay;
@@ -63,6 +68,7 @@ public class ScreenShareService extends Service {
     private Thread audioThread;
     private volatile boolean capturing = false;
     private int captureW = 720;
+    private final ByteArrayOutputStream jpegOut = new ByteArrayOutputStream(32768);
     private int captureH = 1280;
     private long lastFrameMs = 0L;
 
@@ -133,6 +139,7 @@ public class ScreenShareService extends Service {
 
         if (code == Activity.RESULT_OK && data != null) {
             try {
+                serviceActive = true;
                 startProjection(code, data, shareAudio);
             } catch (Throwable e) {
                 tearDown(true);
@@ -200,7 +207,7 @@ public class ScreenShareService extends Service {
         }
 
         int maxDim = Math.max(screenW, screenH);
-        float scale = maxDim > 840 ? (840f / maxDim) : 1f;
+        float scale = maxDim > 720 ? (720f / maxDim) : 1f;
         captureW = Math.max(2, (Math.round(screenW * scale) / 2) * 2);
         captureH = Math.max(2, (Math.round(screenH * scale) / 2) * 2);
 
@@ -219,7 +226,7 @@ public class ScreenShareService extends Service {
             try (Image image = reader.acquireLatestImage()) {
                 if (image == null || !capturing) return;
                 long now = System.currentTimeMillis();
-                if (now - lastFrameMs < 85L) return;
+                if (now - lastFrameMs < 66L) return;
                 lastFrameMs = now;
 
                 int imgW = image.getWidth();
@@ -244,9 +251,9 @@ public class ScreenShareService extends Service {
                     ? Bitmap.createBitmap(raw, 0, 0, imgW, imgH)
                     : raw;
 
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                cropped.compress(Bitmap.CompressFormat.JPEG, 62, out);
-                String b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+                jpegOut.reset();
+                cropped.compress(Bitmap.CompressFormat.JPEG, 56, jpegOut);
+                String b64 = Base64.encodeToString(jpegOut.toByteArray(), Base64.NO_WRAP);
                 FrameListener l = listener;
                 if (l != null) {
                     l.onFrame("data:image/jpeg;base64," + b64, imgW, imgH);
@@ -320,7 +327,7 @@ public class ScreenShareService extends Service {
             rec.startRecording();
 
             audioThread = new Thread(() -> {
-                byte[] chunk = new byte[1280];
+                byte[] chunk = new byte[4410];
                 while (capturing && audioRecord == rec) {
                     try {
                         int read = rec.read(chunk, 0, chunk.length);
@@ -348,6 +355,7 @@ public class ScreenShareService extends Service {
 
     private void tearDown(boolean notify) {
         capturing = false;
+        serviceActive = false;
         if (audioRecord != null) {
             try { audioRecord.stop(); } catch (Throwable ignored) {}
             try { audioRecord.release(); } catch (Throwable ignored) {}
@@ -382,5 +390,10 @@ public class ScreenShareService extends Service {
         tearDown(true);
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         super.onDestroy();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Keep screen projection & audio capture alive while sharing screen
     }
 }

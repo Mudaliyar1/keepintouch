@@ -29,6 +29,7 @@ export const env = z
     VAPID_SUBJECT: z.string().default(""),
     MAX_UPLOAD_MB: z.coerce.number().int().positive().max(100).default(50),
     TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+    REDIS_URL: z.string().default(""),
   })
   .parse(process.env);
 

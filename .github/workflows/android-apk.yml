@@ -43,32 +43,58 @@ jobs:
 
       - name: Build web bundle for Android APK
         env:
-          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://keepintouch-bpsn.onrender.com' }}
-          VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL || 'https://keepintouch-bpsn.onrender.com' }}
+          VITE_SERVER_ORIGIN: ${{ vars.KIT_SERVER_ORIGIN || vars.VITE_API_URL || '' }}
+          VITE_API_URL: ${{ vars.VITE_API_URL || vars.KIT_SERVER_ORIGIN || '' }}
+          VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL || vars.VITE_API_URL || vars.KIT_SERVER_ORIGIN || '' }}
         run: npm run build -w client
 
       - name: Sync Capacitor Android project
         working-directory: client
         run: npx cap sync android
 
-      - name: Cache Android debug keystore for in-place updates
+      - name: Cache Android release keystore
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
+          path: ~/.android/kit-release.keystore
+          key: android-release-keystore-v1
 
-      - name: Build Android APK
+      - name: Build signed Release APK
         working-directory: client/android
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASS: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASS: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
-            mkdir -p ~/.android
-            printf '%s' "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | tr -d '[:space:]' | base64 -d > ~/.android/debug.keystore
+          mkdir -p ~/.android
+          KEYSTORE_PATH="$HOME/.android/kit-release.keystore"
+          STORE_PASS="${RELEASE_STORE_PASS:-keepintouch2026}"
+          KEY_ALIAS="${RELEASE_KEY_ALIAS:-keepintouch}"
+          KEY_PASS="${RELEASE_KEY_PASS:-keepintouch2026}"
+          if [ -n "$RELEASE_KEYSTORE_B64" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+          elif [ ! -f "$KEYSTORE_PATH" ]; then
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Keep in Touch,OU=Mobile,O=Keep in Touch,C=IN"
           fi
-          ./gradlew assembleDebug -PkitVersionCode=${{ github.run_number }} -PkitVersionName=1.0.${{ github.run_number }} --no-daemon
+          ./gradlew assembleRelease \
+            -PkitVersionCode=${{ github.run_number }} \
+            -PkitVersionName=1.0.${{ github.run_number }} \
+            -PkitServerOrigin="${{ vars.KIT_SERVER_ORIGIN || vars.VITE_API_URL || '' }}" \
+            -PkitStoreFile="$KEYSTORE_PATH" \
+            -PkitStorePassword="$STORE_PASS" \
+            -PkitKeyAlias="$KEY_ALIAS" \
+            -PkitKeyPassword="$KEY_PASS" \
+            --no-daemon
 
       - name: Prepare KeepInTouch.apk
-        run: cp client/android/app/build/outputs/apk/debug/app-debug.apk KeepInTouch.apk
+        run: cp client/android/app/build/outputs/apk/release/app-release.apk KeepInTouch.apk
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4

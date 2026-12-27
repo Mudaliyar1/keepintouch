@@ -157,6 +157,7 @@ export const Member = model(
   [
     [{ conversation: 1, user: 1 }, { unique: true }],
     [{ user: 1, archived: 1 }, {}],
+    [{ user: 1, deleted: 1, pinned: -1, updatedAt: -1 }, {}],
   ],
 );
 export const Message = model(
@@ -179,6 +180,7 @@ export const Message = model(
   [
     [{ sender: 1, clientId: 1 }, { unique: true }],
     [{ conversation: 1, _id: -1 }, {}],
+    [{ conversation: 1, createdAt: -1 }, {}],
   ],
 );
 export const GroupEvent = model(

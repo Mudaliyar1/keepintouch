@@ -18,11 +18,13 @@ import { useDispatch, useSelector } from "react-redux";
 import { Brand, Busy, Field, ThemeSelect } from "../components/common";
 import { AmbientHero } from "../components/AmbientHero";
 import {
+  getApiOrigin,
   isNativeAndroidApp,
   isPwaStandalone,
   request,
   errorText,
   session,
+  setServerOrigin,
 } from "../store";
 
 export function PasswordField({
@@ -75,6 +77,11 @@ const titles = {
 };
 
 export function AuthPage({ mode }) {
+  const nativeApk = isNativeAndroidApp();
+  const [serverUrl, setServerUrl] = useState(() => getApiOrigin());
+  const [showServerConfig, setShowServerConfig] = useState(
+    () => nativeApk && !getApiOrigin(),
+  );
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -110,6 +117,12 @@ export function AuthPage({ mode }) {
     setBusy(true);
     setError("");
     try {
+      if (nativeApk) {
+        const appliedOrigin = setServerOrigin(serverUrl);
+        if (!appliedOrigin) {
+          throw new Error("Please enter your server URL (e.g. https://your-domain.com).");
+        }
+      }
       const data = Object.fromEntries(new FormData(event.currentTarget));
       if (mode === "register") {
         data.phone = `${data.country}${data.phone.replace(/^0+/, "")}`;
@@ -312,6 +325,30 @@ export function AuthPage({ mode }) {
                   </span>
                 </label>
               </>
+            )}
+            {nativeApk && (
+              <div className="mb-2">
+                {showServerConfig ? (
+                  <Field label="Server URL">
+                    <input
+                      className="form-control"
+                      type="url"
+                      placeholder="https://your-domain.com"
+                      value={serverUrl}
+                      onChange={(e) => setServerUrl(e.target.value)}
+                      required
+                    />
+                  </Field>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-link px-0 text-decoration-none"
+                    onClick={() => setShowServerConfig(true)}
+                  >
+                    Server: {serverUrl || "Not set"} · Change
+                  </button>
+                )}
+              </div>
             )}
             {mode === "login" && (
               <div className="auth-options">

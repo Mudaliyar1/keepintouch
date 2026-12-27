@@ -174,7 +174,7 @@ export function attachSockets(server) {
         setTimeout(() => {
           if (mongoose.connection.readyState === 1 && !sessionOnline(sessionId))
             disconnectSessionCalls(userId, sessionId).catch(() => {});
-        }, 25000).unref?.();
+        }, 45000).unref?.();
         if (await isUserOnlineAnywhere(userId)) return;
         setTimeout(() => {
           if (mongoose.connection.readyState === 1)
@@ -197,7 +197,7 @@ export function attachSockets(server) {
             !(await isUserOnlineAnywhere(userId))
           )
             disconnectCalls(userId).catch(() => {});
-        }, 30000).unref?.();
+        }, 45000).unref?.();
       } catch {}
     });
   });

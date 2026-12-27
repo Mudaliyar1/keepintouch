@@ -158,13 +158,6 @@ function ServiceWorker() {
         .then((status) => {
           const pending = getPendingNativeUpdate();
           if (status === "ready" && pending) {
-            if (pending.kind === "ota" && !window.__kitCallOpen) {
-              applyAppUpdate().catch(() => {
-                setDismissed(false);
-                setNativeUpdate(pending);
-              });
-              return;
-            }
             setDismissed(false);
             setNativeUpdate(pending);
           }
@@ -175,10 +168,8 @@ function ServiceWorker() {
       if (document.visibilityState === "visible") syncNativeUpdates();
     };
     syncNativeUpdates();
-    window.addEventListener("kit-ota-ready", syncNativeUpdates);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      window.removeEventListener("kit-ota-ready", syncNativeUpdates);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [nativeApp]);
@@ -191,12 +182,6 @@ function ServiceWorker() {
     setUpdateError("");
     try {
       const result = await applyAppUpdate();
-      if (result === "needs-permission") {
-        setUpdateError(
-          "Allow 'Install unknown apps' in Android Settings, then tap Update now again.",
-        );
-        return;
-      }
       if (!result && !nativeApp) await updateServiceWorker(true);
     } catch {
       setUpdateError("The update could not finish. Please try again.");
