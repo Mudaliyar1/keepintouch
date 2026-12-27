@@ -448,6 +448,7 @@ export function CallsProvider({ children }) {
   const nativeScreenCleanupRef = useRef(null);
   const nativeScreenStoppedRef = useRef(false);
   const screenPromptingRef = useRef(false);
+  const restoreCameraAfterShareRef = useRef(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [isRemoteScreenSharing, setIsRemoteScreenSharing] = useState(false);
   const [isRemoteCameraOff, setIsRemoteCameraOff] = useState(false);
@@ -1209,13 +1210,61 @@ export function CallsProvider({ children }) {
       );
     }
 
-    const camTrack =
+    let camTrack =
       prevCamTrackRef.current?.readyState === "live"
         ? prevCamTrackRef.current
         : local.current
             ?.getVideoTracks()
             .find((t) => t.readyState === "live") || null;
     prevCamTrackRef.current = null;
+    const shouldRestoreCamera = restoreCameraAfterShareRef.current;
+    restoreCameraAfterShareRef.current = false;
+
+    if (
+      !camTrack &&
+      shouldRestoreCamera &&
+      active &&
+      active.status === "answered" &&
+      active.type === "video"
+    ) {
+      try {
+        const videoStream = await acquireMedia({
+          video: {
+            facingMode: facingModeRef.current || "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, max: 30 },
+          },
+        }).catch(() =>
+          acquireMedia({
+            video: { facingMode: facingModeRef.current || "user" },
+          }),
+        );
+        const restored = videoStream?.getVideoTracks?.()[0];
+        if (restored && current.current?._id === active._id) {
+          let localStream = local.current;
+          if (localStream) {
+            localStream.getVideoTracks().forEach((t) => {
+              t.stop();
+              localStream.removeTrack(t);
+            });
+            localStream.addTrack(restored);
+          } else {
+            localStream = new MediaStream([restored]);
+            local.current = localStream;
+          }
+          setStream(new MediaStream(localStream.getTracks()));
+          cameraRef.current = true;
+          setCamera(true);
+          camTrack = restored;
+          emit("call:media-state", { id: active._id, camera: true }).catch(
+            () => {},
+          );
+        } else {
+          videoStream?.getTracks?.().forEach((t) => t.stop());
+        }
+      } catch {}
+    }
 
     const peerEntries = [...peersRef.current.entries()].filter(
       ([key]) => !(active?.group && key === "__primary__"),
@@ -1240,26 +1289,30 @@ export function CallsProvider({ children }) {
           videoTransceiver?.sender ||
           conn.getSenders().find((s) => s.track?.kind === "video");
         if (sender) {
+          if (conn.signalingState === "have-local-offer") {
+            try {
+              await conn.setLocalDescription({ type: "rollback" });
+            } catch {}
+          }
           if (camTrack) {
             if (videoTransceiver) videoTransceiver.direction = "sendrecv";
             await sender.replaceTrack(camTrack);
+            try {
+              if (local.current) sender.setStreams?.(local.current);
+            } catch {}
+            await tuneVideoSender(sender, false);
           } else {
             await sender.replaceTrack(null);
             if (videoTransceiver) videoTransceiver.direction = "recvonly";
-            if (active && active.status === "answered") {
-              if (conn.signalingState === "have-local-offer") {
-                try {
-                  await conn.setLocalDescription({ type: "rollback" });
-                } catch {}
-              }
-              const offer = await conn.createOffer();
-              await conn.setLocalDescription(offer);
-              await emit("call:offer", {
-                id: active._id,
-                ...(active.group && peerId ? { target: peerId } : {}),
-                signal: { type: offer.type, sdp: offer.sdp },
-              });
-            }
+          }
+          if (active && active.status === "answered") {
+            const offer = await conn.createOffer();
+            await conn.setLocalDescription(offer);
+            await emit("call:offer", {
+              id: active._id,
+              ...(active.group && peerId ? { target: peerId } : {}),
+              signal: { type: offer.type, sdp: offer.sdp },
+            });
           }
         }
       } catch {}
@@ -1290,6 +1343,7 @@ export function CallsProvider({ children }) {
     let frameHandle = null;
     let audioHandle = null;
     let stopHandle = null;
+    let errorHandle = null;
     let keepAliveTimer = null;
     let lastDrawnAt = Date.now();
     let pcmCtx = null;
@@ -1435,9 +1489,13 @@ export function CallsProvider({ children }) {
       try {
         await stopHandle?.remove?.();
       } catch {}
+      try {
+        await errorHandle?.remove?.();
+      } catch {}
       frameHandle = null;
       audioHandle = null;
       stopHandle = null;
+      errorHandle = null;
       try {
         keepOsc?.stop?.();
       } catch {}
@@ -1465,6 +1523,11 @@ export function CallsProvider({ children }) {
         .finally(() => {
           nativeScreenStoppedRef.current = false;
         });
+    });
+    errorHandle = await plugin.addListener("screenError", (payload) => {
+      if (payload?.message) {
+        store.dispatch(toast(payload.message));
+      }
     });
 
     try {
@@ -1524,6 +1587,7 @@ export function CallsProvider({ children }) {
           display = await acquireNativeAndroidScreenStream(withAudio);
         } finally {
           screenPromptingRef.current = false;
+    restoreCameraAfterShareRef.current = false;
         }
       } else {
         try {
@@ -1561,11 +1625,27 @@ export function CallsProvider({ children }) {
       } catch {}
       screenStreamRef.current = display;
       screenTrackRef.current = track;
-      prevCamTrackRef.current =
-        cameraRef.current
+      const hadActiveCamera = Boolean(
+        cameraRef.current &&
+          local.current?.getVideoTracks().some((t) => t.readyState === "live" && t.enabled),
+      );
+      restoreCameraAfterShareRef.current = hadActiveCamera;
+      prevCamTrackRef.current = null;
+      // Release hardware camera while sharing screen so Android Camera2 and MediaProjection encoders do not conflict
+      if (hasNativeBridge && local.current?.getVideoTracks().length) {
+        local.current.getVideoTracks().forEach((t) => {
+          try {
+            t.stop();
+            local.current.removeTrack(t);
+          } catch {}
+        });
+        setStream(new MediaStream(local.current.getTracks()));
+      } else {
+        prevCamTrackRef.current = hadActiveCamera
           ? local.current?.getVideoTracks().find((t) => t.readyState === "live" && t.enabled) ||
             null
           : null;
+      }
 
       // Replace or add video track on every active peer connection
       const peerEntries = [...peersRef.current.entries()].filter(
@@ -1598,17 +1678,17 @@ export function CallsProvider({ children }) {
             videoTransceiver.direction = "sendrecv";
             await videoTransceiver.sender.replaceTrack(track);
             try {
-              videoTransceiver.sender.setStreams?.(local.current || display);
+              videoTransceiver.sender.setStreams?.(display);
             } catch {}
             activeSender = videoTransceiver.sender;
           } else if (videoSender) {
             await videoSender.replaceTrack(track);
             try {
-              videoSender.setStreams?.(local.current || display);
+              videoSender.setStreams?.(display);
             } catch {}
             activeSender = videoSender;
           } else {
-            activeSender = conn.addTrack(track, local.current || display);
+            activeSender = conn.addTrack(track, display);
           }
           await tuneVideoSender(activeSender, true);
           const offer = await conn.createOffer();
@@ -1642,8 +1722,8 @@ export function CallsProvider({ children }) {
       };
       setScreenSharing(true);
       setSpotlightId("__self_screen__");
-      // On a voice-only call (no remote video yet), show your shared screen on the main stage
-      if (active.type !== "video") {
+      // Show shared screen on the main stage when voice-only or remote video isn't visible
+      if (active.type !== "video" || !hasRemoteVideoTrack || isRemoteCameraOff) {
         setIsSelfPrimary(true);
       }
       emit("call:media-state", { id: active._id, screen: true }).catch(
@@ -1804,6 +1884,7 @@ export function CallsProvider({ children }) {
     renegotiatingRef.current = false;
     lastRecoveryRef.current = 0;
     screenPromptingRef.current = false;
+    restoreCameraAfterShareRef.current = false;
     if (screenAudioCleanupRef.current) {
       screenAudioCleanupRef.current().catch(() => {});
       screenAudioCleanupRef.current = null;
@@ -3339,6 +3420,7 @@ export function CallsProvider({ children }) {
         primaryEl.volume = 1;
         remoteVideo.current = primaryEl;
         if (
+          !isNativeAndroidApp() &&
           selectedOutputIdRef.current &&
           typeof primaryEl.setSinkId === "function"
         ) {
@@ -3359,6 +3441,7 @@ export function CallsProvider({ children }) {
         miniEl.volume = 1;
         remoteVideo.current = miniEl;
         if (
+          !isNativeAndroidApp() &&
           selectedOutputIdRef.current &&
           typeof miniEl.setSinkId === "function"
         ) {
@@ -3876,6 +3959,7 @@ export function CallsProvider({ children }) {
     }
     if (
       videoEl &&
+      !isNativeAndroidApp() &&
       videoEl.dataset?.kitKeepMuted !== "true" &&
       selectedOutputIdRef.current &&
       typeof videoEl.setSinkId === "function"
@@ -3900,6 +3984,7 @@ export function CallsProvider({ children }) {
       audioEl.muted = false;
       audioEl.volume = 1;
       if (
+        !isNativeAndroidApp() &&
         selectedOutputIdRef.current &&
         typeof audioEl.setSinkId === "function"
       ) {
@@ -4006,7 +4091,7 @@ export function CallsProvider({ children }) {
     <AnimatePresence>
       {screenMenuOpen && !screenSharing && (
         <motion.div
-          className="vc-audio-popover"
+          className="vc-audio-popover vc-screen-popover"
           role="menu"
           aria-label="Screen share options"
           initial={{ opacity: 0, y: 8, scale: 0.94 }}
@@ -4042,7 +4127,7 @@ export function CallsProvider({ children }) {
     <AnimatePresence>
       {audioMenuOpen && (
         <motion.div
-          className="vc-audio-popover"
+          className="vc-audio-popover vc-screen-popover"
           role="menu"
           aria-label="Audio output"
           initial={{ opacity: 0, y: 8, scale: 0.94 }}

@@ -8977,6 +8977,10 @@ body.has-call-bar .dynamic-island {
 .vid-dock .vc-audio-popover {
   bottom: calc(100% + 18px);
 }
+.vid-dock .vc-screen-popover {
+  left: auto;
+  right: -44px;
+}
 @media (min-width: 768px) {
   .vid-self-pip {
     width: 132px;

@@ -42,6 +42,13 @@ public class ScreenSharePlugin extends Plugin {
             }
 
             @Override
+            public void onError(String message) {
+                JSObject payload = new JSObject();
+                payload.put("message", message != null ? message : "Screen share error");
+                notifyListeners("screenError", payload);
+            }
+
+            @Override
             public void onStopped() {
                 notifyListeners("screenStopped", new JSObject());
             }

@@ -41,6 +41,7 @@ public class ScreenShareService extends Service {
     public interface FrameListener {
         void onFrame(String dataUrl, int width, int height);
         void onAudio(String pcm16Base64, int sampleRate);
+        void onError(String message);
         void onStopped();
     }
 
@@ -141,6 +142,8 @@ public class ScreenShareService extends Service {
                 : 0;
             ServiceCompat.startForeground(this, NOTIF_ID, notification, fgsType);
         } catch (Throwable e) {
+            FrameListener l = listener;
+            if (l != null) l.onError("Screen capture permission failed: " + e.getClass().getSimpleName());
             notifyStopped();
             stopSelf();
             return START_NOT_STICKY;
@@ -158,6 +161,8 @@ public class ScreenShareService extends Service {
                 serviceActive = true;
                 startProjection(code, data, shareAudio);
             } catch (Throwable e) {
+                FrameListener l = listener;
+                if (l != null) l.onError("Screen projection failed: " + e.getClass().getSimpleName());
                 tearDown(true);
                 stopSelf();
             }
