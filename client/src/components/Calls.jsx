@@ -9,6 +9,7 @@ import {
   Camera,
   CameraOff,
   Check,
+  Headphones,
   Maximize,
   Maximize2,
   MessageCircle,
@@ -125,6 +126,7 @@ function ParticipantTile({
   stream,
   isSelf = false,
   isMuted = false,
+  isCameraOff = false,
   isScreenSpotlight = false,
   isScreenShare = false,
   statusLabel = "",
@@ -197,7 +199,7 @@ function ParticipantTile({
 
   return (
     <div
-      className={`vc-participant-tile ${isScreenSpotlight ? "is-spotlight" : ""} ${!hasVideo ? "is-audio-only" : ""}`}
+      className={`vc-participant-tile ${isScreenSpotlight ? "is-spotlight" : ""} ${!hasVideo || isCameraOff ? "is-audio-only" : ""}`}
       role={onClick ? "button" : undefined}
       tabIndex={onClick ? 0 : undefined}
       onClick={onClick}
@@ -217,7 +219,7 @@ function ParticipantTile({
         muted={isSelf}
         data-kit-remote-media={!isSelf ? "true" : undefined}
         style={{
-          opacity: hasVideo ? 1 : 0,
+          opacity: hasVideo && !isCameraOff ? 1 : 0,
           pointerEvents: "none",
           objectFit: isScreenSpotlight || isScreenShare ? "contain" : "cover",
         }}
@@ -225,7 +227,7 @@ function ParticipantTile({
       {spotlightHint && (
         <span className="vc-spotlight-hint">{spotlightHint}</span>
       )}
-      {!hasVideo && (
+      {(!hasVideo || isCameraOff) && (
         <div className="vc-tile-avatar-wrap">
           <span className="vc-tile-avatar-ring">
             <Avatar person={person} size={64} />
@@ -373,6 +375,52 @@ export function CallsProvider({ children }) {
       timers.forEach((tid) => clearTimeout(tid));
     };
   }, [call?._id, call?.status, call?.type, call?.otherDevice, stream, remoteStream, remoteTrackTick, minimized]);
+
+  useEffect(() => {
+    if (!call || call.otherDevice) return;
+    const syncNativeSnapshot = (res) => {
+      if (!res) return;
+      const hp = Boolean(res.headphones);
+      const bt = Boolean(res.bluetooth);
+      setNativeAudioRoutes({
+        headphones: hp,
+        headphonesName: res.headphonesName || "Headphones",
+        bluetooth: bt,
+        bluetoothName: res.bluetoothName || "Bluetooth",
+      });
+      if (
+        (audioRouteRef.current === "headphones" && !hp) ||
+        (audioRouteRef.current !== "earpiece" &&
+          audioRouteRef.current !== "speaker" &&
+          audioRouteRef.current !== "headphones" &&
+          !bt)
+      ) {
+        const nextRoute = call.type === "video" ? "speaker" : "earpiece";
+        audioRouteRef.current = nextRoute;
+        setAudioRoute(nextRoute);
+        setSpeakerOn(nextRoute === "speaker");
+        window.Capacitor?.Plugins?.CallBridge?.setSpeaker?.({
+          speaker: nextRoute === "speaker",
+          route: nextRoute,
+        }).catch(() => {});
+      }
+    };
+
+    refreshAudioOutputs().catch(() => {});
+    const bridge = window.Capacitor?.Plugins?.CallBridge;
+    let handlePromise = null;
+    if (bridge?.addListener) {
+      handlePromise = bridge.addListener("audioDevicesChanged", syncNativeSnapshot);
+    }
+    const onDeviceChange = () => {
+      refreshAudioOutputs().catch(() => {});
+    };
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+      handlePromise?.then?.((h) => h?.remove?.()).catch?.(() => {});
+    };
+  }, [call?._id, call?.otherDevice, call?.type]);
   const remoteAudioRef = useRef(null);
   const remoteAudioRefs = useRef({});
   const selectedOutputIdRef = useRef("");
@@ -381,6 +429,12 @@ export function CallsProvider({ children }) {
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(false);
   const [audioOutputs, setAudioOutputs] = useState([]);
+  const [nativeAudioRoutes, setNativeAudioRoutes] = useState({
+    headphones: false,
+    headphonesName: "",
+    bluetooth: false,
+    bluetoothName: "",
+  });
   const [audioRoute, setAudioRoute] = useState("earpiece");
   const audioRouteRef = useRef("earpiece");
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
@@ -393,9 +447,12 @@ export function CallsProvider({ children }) {
   const [switchingMode, setSwitchingMode] = useState(false);
   const nativeScreenCleanupRef = useRef(null);
   const nativeScreenStoppedRef = useRef(false);
+  const screenPromptingRef = useRef(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [isRemoteScreenSharing, setIsRemoteScreenSharing] = useState(false);
+  const [isRemoteCameraOff, setIsRemoteCameraOff] = useState(false);
   const [remoteScreenIds, setRemoteScreenIds] = useState(() => new Set());
+  const [remoteCameraOffIds, setRemoteCameraOffIds] = useState(() => new Set());
   const [spotlightId, setSpotlightId] = useState(null);
   const [remoteScreenHeuristic, setRemoteScreenHeuristic] = useState(false);
   const [isSelfPrimary, setIsSelfPrimary] = useState(false);
@@ -651,9 +708,25 @@ export function CallsProvider({ children }) {
     setMuted(nextMuted);
   }
   const BT_DEVICE_RE =
-    /bluetooth|airpods|buds|headset|headphone|earphone|earbuds|hands-free|wh-|wf-|boat|oneplus|jbl|bose|sony|beats|jabra|pixel\s?buds|galaxy\s?buds/i;
+    /bluetooth|airpods|buds|earbuds|hands-free|wh-|wf-|boat|oneplus|jbl|bose|sony|beats|jabra|pixel\s?buds|galaxy\s?buds/i;
+  const HEADPHONE_DEVICE_RE =
+    /headphone|earphone|headset|wired|usb\s*audio|analog|3\.5mm/i;
 
   async function refreshAudioOutputs() {
+    if (isNativeAndroidApp()) {
+      try {
+        const res =
+          await window.Capacitor?.Plugins?.CallBridge?.getAudioRoutes?.();
+        if (res) {
+          setNativeAudioRoutes({
+            headphones: Boolean(res.headphones),
+            headphonesName: res.headphonesName || "Headphones",
+            bluetooth: Boolean(res.bluetooth),
+            bluetoothName: res.bluetoothName || "Bluetooth",
+          });
+        }
+      } catch {}
+    }
     if (!navigator.mediaDevices?.enumerateDevices) return [];
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
@@ -728,6 +801,14 @@ export function CallsProvider({ children }) {
       const comm = outputs.find((d) => d.deviceId === "communications");
       return comm?.deviceId || "default";
     }
+    if (routeKey === "headphones") {
+      const wired = outputs.find(
+        (d) =>
+          !BT_DEVICE_RE.test(d.label || "") &&
+          HEADPHONE_DEVICE_RE.test(d.label || ""),
+      );
+      return wired?.deviceId || "default";
+    }
     return routeKey;
   };
 
@@ -770,6 +851,12 @@ export function CallsProvider({ children }) {
       store.dispatch(toast("Speaker on"));
     } else if (routeKey === "earpiece") {
       store.dispatch(toast("Phone earpiece active"));
+    } else if (routeKey === "headphones") {
+      store.dispatch(
+        toast(
+          deviceLabel ? `Audio routed to ${deviceLabel}` : "Headphones active",
+        ),
+      );
     } else {
       store.dispatch(
         toast(
@@ -781,8 +868,28 @@ export function CallsProvider({ children }) {
 
   async function handleSpeakerClick() {
     const outputs = await refreshAudioOutputs();
+    if (isNativeAndroidApp()) {
+      const res =
+        await window.Capacitor?.Plugins?.CallBridge?.getAudioRoutes?.().catch(
+          () => null,
+        );
+      const hasExtra = Boolean(res?.headphones || res?.bluetooth);
+      if (hasExtra) {
+        setMoreOpen(false);
+        setAudioMenuOpen((open) => !open);
+        return;
+      }
+      const nextRoute = audioRoute === "speaker" ? "earpiece" : "speaker";
+      applyAudioRoute(nextRoute);
+      return;
+    }
     const btDevices = outputs.filter((d) => BT_DEVICE_RE.test(d.label || ""));
-    if (btDevices.length > 0 || outputs.length > 2) {
+    const hpDevices = outputs.filter(
+      (d) =>
+        !BT_DEVICE_RE.test(d.label || "") &&
+        HEADPHONE_DEVICE_RE.test(d.label || ""),
+    );
+    if (btDevices.length > 0 || hpDevices.length > 0 || outputs.length > 2) {
       setMoreOpen(false);
       setAudioMenuOpen((open) => !open);
       return;
@@ -888,13 +995,12 @@ export function CallsProvider({ children }) {
 
         cameraRef.current = true;
         setCamera(true);
+        emit("call:media-state", { id: active._id, camera: true }).catch(() => {});
         update({ ...active, type: "video" });
       } else {
         // Video -> Voice
-        if (screenTrackRef.current) {
-          screenTrackRef.current.stop();
-          screenTrackRef.current = null;
-          setScreenSharing(false);
+        if (screenSharing || screenTrackRef.current || nativeScreenCleanupRef.current) {
+          await stopScreenShare().catch(() => {});
         }
         const localStream = local.current;
         if (localStream) {
@@ -940,6 +1046,7 @@ export function CallsProvider({ children }) {
 
         cameraRef.current = false;
         setCamera(false);
+        emit("call:media-state", { id: active._id, camera: false }).catch(() => {});
         update({ ...active, type: "voice" });
       }
     } catch (err) {
@@ -1412,7 +1519,12 @@ export function CallsProvider({ children }) {
     try {
       let display;
       if (hasNativeBridge) {
-        display = await acquireNativeAndroidScreenStream(withAudio);
+        screenPromptingRef.current = true;
+        try {
+          display = await acquireNativeAndroidScreenStream(withAudio);
+        } finally {
+          screenPromptingRef.current = false;
+        }
       } else {
         try {
           display = await navigator.mediaDevices.getDisplayMedia({
@@ -1450,8 +1562,10 @@ export function CallsProvider({ children }) {
       screenStreamRef.current = display;
       screenTrackRef.current = track;
       prevCamTrackRef.current =
-        local.current?.getVideoTracks().find((t) => t.readyState === "live") ||
-        null;
+        cameraRef.current
+          ? local.current?.getVideoTracks().find((t) => t.readyState === "live" && t.enabled) ||
+            null
+          : null;
 
       // Replace or add video track on every active peer connection
       const peerEntries = [...peersRef.current.entries()].filter(
@@ -1464,6 +1578,11 @@ export function CallsProvider({ children }) {
       for (const [peerId, conn] of peerEntries) {
         if (!conn || conn.connectionState === "closed") continue;
         try {
+          if (conn.signalingState === "have-local-offer") {
+            try {
+              await conn.setLocalDescription({ type: "rollback" });
+            } catch {}
+          }
           const videoTransceiver = conn
             .getTransceivers?.()
             .find(
@@ -1474,46 +1593,31 @@ export function CallsProvider({ children }) {
           const videoSender =
             videoTransceiver?.sender ||
             conn.getSenders().find((s) => s.track?.kind === "video");
-          const canHotReplace = Boolean(
-            videoSender &&
-              videoSender.track &&
-              (!videoTransceiver ||
-                ["sendrecv", "sendonly"].includes(
-                  videoTransceiver.currentDirection,
-                )),
-          );
-          if (canHotReplace) {
+          let activeSender = null;
+          if (videoTransceiver) {
+            videoTransceiver.direction = "sendrecv";
+            await videoTransceiver.sender.replaceTrack(track);
+            try {
+              videoTransceiver.sender.setStreams?.(local.current || display);
+            } catch {}
+            activeSender = videoTransceiver.sender;
+          } else if (videoSender) {
             await videoSender.replaceTrack(track);
             try {
               videoSender.setStreams?.(local.current || display);
             } catch {}
-            await tuneVideoSender(videoSender, true);
+            activeSender = videoSender;
           } else {
-            let activeSender = null;
-            if (videoTransceiver) {
-              videoTransceiver.direction = "sendrecv";
-              await videoTransceiver.sender.replaceTrack(track);
-              try {
-                videoTransceiver.sender.setStreams?.(local.current || display);
-              } catch {}
-              activeSender = videoTransceiver.sender;
-            } else {
-              activeSender = conn.addTrack(track, local.current || display);
-            }
-            await tuneVideoSender(activeSender, true);
-            if (conn.signalingState === "have-local-offer") {
-              try {
-                await conn.setLocalDescription({ type: "rollback" });
-              } catch {}
-            }
-            const offer = await conn.createOffer();
-            await conn.setLocalDescription(offer);
-            await emit("call:offer", {
-              id: active._id,
-              ...(active.group && peerId ? { target: peerId } : {}),
-              signal: { type: offer.type, sdp: offer.sdp },
-            });
+            activeSender = conn.addTrack(track, local.current || display);
           }
+          await tuneVideoSender(activeSender, true);
+          const offer = await conn.createOffer();
+          await conn.setLocalDescription(offer);
+          await emit("call:offer", {
+            id: active._id,
+            ...(active.group && peerId ? { target: peerId } : {}),
+            signal: { type: offer.type, sdp: offer.sdp },
+          });
         } catch (err) {
           console.warn("Screen share negotiation failed for peer", peerId, err);
         }
@@ -1673,6 +1777,7 @@ export function CallsProvider({ children }) {
     }
   }
   async function toggleCamera() {
+    const active = current.current;
     const tracks = (local.current?.getVideoTracks() || []).filter(
       (t) => t.readyState === "live",
     );
@@ -1684,6 +1789,11 @@ export function CallsProvider({ children }) {
     tracks.forEach((track) => (track.enabled = nextCamera));
     cameraRef.current = nextCamera;
     setCamera(nextCamera);
+    if (active?._id && !active.otherDevice) {
+      emit("call:media-state", { id: active._id, camera: nextCamera }).catch(
+        () => {},
+      );
+    }
   }
   function cleanup(clearStorage = true) {
     resetPeer();
@@ -1693,6 +1803,7 @@ export function CallsProvider({ children }) {
     window.Capacitor?.Plugins?.CallBridge?.dismissIncomingCall?.().catch(() => {});
     renegotiatingRef.current = false;
     lastRecoveryRef.current = 0;
+    screenPromptingRef.current = false;
     if (screenAudioCleanupRef.current) {
       screenAudioCleanupRef.current().catch(() => {});
       screenAudioCleanupRef.current = null;
@@ -1717,7 +1828,9 @@ export function CallsProvider({ children }) {
     setScreenSharing(false);
     setScreenMenuOpen(false);
     setIsRemoteScreenSharing(false);
+    setIsRemoteCameraOff(false);
     setRemoteScreenIds(new Set());
+    setRemoteCameraOffIds(new Set());
     setSpotlightId(null);
     setRemoteScreenHeuristic(false);
     setIsSelfPrimary(false);
@@ -2661,6 +2774,17 @@ export function CallsProvider({ children }) {
       if (fromId === String(user?._id || user?.id || "")) {
         return;
       }
+      if (typeof row?.camera === "boolean") {
+        setIsRemoteCameraOff(!row.camera);
+        if (fromId) {
+          setRemoteCameraOffIds((prev) => {
+            const next = new Set(prev);
+            if (!row.camera) next.add(fromId);
+            else next.delete(fromId);
+            return next;
+          });
+        }
+      }
       if (typeof row?.screen === "boolean") {
         setIsRemoteScreenSharing(row.screen);
         if (fromId) {
@@ -3055,12 +3179,15 @@ export function CallsProvider({ children }) {
       if (!active || active.otherDevice || active.status !== "answered") return;
       if (document.visibilityState === "hidden") {
         releaseWakeLock();
-        if (active.type === "video") enterSystemPip();
+        if (active.type === "video" && !screenPromptingRef.current) {
+          enterSystemPip();
+        }
         return;
       }
       requestWakeLock();
       exitSystemPip();
       remoteVideo.current?.play?.().catch(() => {});
+      if (screenPromptingRef.current) return;
       ensureSocket()
         .then((connected) =>
           connected ? ensureLiveMedia(active.type, active._id) : null,
@@ -3159,16 +3286,22 @@ export function CallsProvider({ children }) {
   }, [remoteStream, remoteTrackTick, isSelfPrimary, minimized, screenSharing, isRemoteScreenSharing]);
   const hasRemoteVideoTrack = (() => {
     void remoteTrackTick;
-    const primaryVideo = Boolean(
+    const primaryHasLive = Boolean(
       remoteStream
         ?.getVideoTracks?.()
         .some((track) => track.readyState === "live" && track.enabled && !track.muted),
     );
-    const peerVideo = remotePeers.some((entry) =>
-      entry.stream
-        ?.getVideoTracks?.()
-        .some((track) => track.readyState === "live" && track.enabled && !track.muted),
-    );
+    const primaryVideo =
+      primaryHasLive && (!isRemoteCameraOff || isRemoteScreenSharing || remoteScreenHeuristic);
+    const peerVideo = remotePeers.some((entry) => {
+      const hasLive = Boolean(
+        entry.stream
+          ?.getVideoTracks?.()
+          .some((track) => track.readyState === "live" && track.enabled && !track.muted),
+      );
+      if (!hasLive) return false;
+      return !remoteCameraOffIds.has(entry.id) || remoteScreenIds.has(entry.id);
+    });
     return primaryVideo || peerVideo;
   })();
 
@@ -3777,19 +3910,46 @@ export function CallsProvider({ children }) {
       audioEl.play?.().catch(() => {});
     }
   };
+  const nativeApk = isNativeAndroidApp();
   const dedupedOutputs = deduplicateAudioOutputs(audioOutputs, BT_DEVICE_RE);
   const btOutputs = dedupedOutputs.filter((d) => d.isBluetooth);
+  const headphoneOutputs = dedupedOutputs.filter(
+    (d) =>
+      !d.isBluetooth &&
+      HEADPHONE_DEVICE_RE.test(d.label || d.displayLabel || "") &&
+      !/speaker|earpiece|handset/i.test(d.displayLabel || ""),
+  );
+  const hasConnectedHeadphones = nativeApk
+    ? Boolean(nativeAudioRoutes.headphones)
+    : headphoneOutputs.length > 0;
+  const isHeadphoneActive = audioRoute === "headphones";
   const isBtActive =
-    audioRoute !== "earpiece" && audioRoute !== "speaker";
-  const hasMultipleOutputs = btOutputs.length > 0 || dedupedOutputs.length > 2;
-  const extraOutputs = btOutputs.length
-    ? btOutputs
-    : dedupedOutputs.filter(
-        (d) =>
-          d.deviceId !== "default" &&
-          d.deviceId !== "communications" &&
-          !/speaker|earpiece|handset/i.test(d.displayLabel || ""),
-      );
+    audioRoute !== "earpiece" &&
+    audioRoute !== "speaker" &&
+    audioRoute !== "headphones";
+  const extraOutputs = nativeApk
+    ? [
+        ...(nativeAudioRoutes.bluetooth
+          ? [
+              {
+                deviceId: "bluetooth",
+                displayLabel: nativeAudioRoutes.bluetoothName || "Bluetooth",
+              },
+            ]
+          : []),
+      ]
+    : btOutputs.length
+      ? btOutputs
+      : dedupedOutputs.filter(
+          (d) =>
+            d.deviceId !== "default" &&
+            d.deviceId !== "communications" &&
+            !HEADPHONE_DEVICE_RE.test(d.label || d.displayLabel || "") &&
+            !/speaker|earpiece|handset/i.test(d.displayLabel || ""),
+        );
+  const hasMultipleOutputs =
+    hasConnectedHeadphones ||
+    (nativeApk ? Boolean(nativeAudioRoutes.bluetooth) : btOutputs.length > 0 || dedupedOutputs.length > 2);
 
   const isRemoteVideoScreen = isRemoteScreenSharing || remoteScreenHeuristic;
   const selfMiniCardW = viewport.w >= 768 ? 132 : 104;
@@ -3920,6 +4080,32 @@ export function CallsProvider({ children }) {
               <Check size={15} className="vc-audio-check" />
             )}
           </button>
+          {hasConnectedHeadphones && (
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={audioRoute === "headphones"}
+              className={audioRoute === "headphones" ? "is-selected" : ""}
+              onClick={() =>
+                applyAudioRoute(
+                  "headphones",
+                  nativeApk
+                    ? nativeAudioRoutes.headphonesName || "Headphones"
+                    : headphoneOutputs[0]?.displayLabel || "Headphones",
+                )
+              }
+            >
+              <Headphones size={16} />
+              <span>
+                {nativeApk
+                  ? nativeAudioRoutes.headphonesName || "Headphones"
+                  : headphoneOutputs[0]?.displayLabel || "Headphones"}
+              </span>
+              {audioRoute === "headphones" && (
+                <Check size={15} className="vc-audio-check" />
+              )}
+            </button>
+          )}
           {extraOutputs.map((device, idx) => {
             const label =
               device.displayLabel ||
@@ -4327,6 +4513,7 @@ export function CallsProvider({ children }) {
                       stream,
                       isSelf: true,
                       isMuted: muted,
+                      isCameraOff: !camera,
                       isScreenShare: false,
                       statusLabel: "",
                     },
@@ -4336,6 +4523,9 @@ export function CallsProvider({ children }) {
                       stream: entry.stream,
                       isSelf: false,
                       isMuted: false,
+                      isCameraOff:
+                        remoteCameraOffIds.has(entry.id) &&
+                        !remoteScreenIds.has(entry.id),
                       isScreenShare: remoteScreenIds.has(entry.id),
                       statusLabel:
                         entry.status === "ringing"
@@ -4366,6 +4556,7 @@ export function CallsProvider({ children }) {
                               stream={spotlightItem.stream}
                               isSelf={spotlightItem.isSelf}
                               isMuted={spotlightItem.isMuted}
+                              isCameraOff={spotlightItem.isCameraOff}
                               isScreenSpotlight
                               isScreenShare={spotlightItem.isScreenShare}
                               statusLabel={spotlightItem.statusLabel}
@@ -4396,6 +4587,7 @@ export function CallsProvider({ children }) {
                                   stream={item.stream}
                                   isSelf={item.isSelf}
                                   isMuted={item.isMuted}
+                                  isCameraOff={item.isCameraOff}
                                   isScreenShare={item.isScreenShare}
                                   statusLabel={item.statusLabel}
                                   onClick={(event) => {
@@ -4426,6 +4618,7 @@ export function CallsProvider({ children }) {
                             stream={item.stream}
                             isSelf={item.isSelf}
                             isMuted={item.isMuted}
+                            isCameraOff={item.isCameraOff}
                             isScreenShare={item.isScreenShare}
                             statusLabel={item.statusLabel}
                             onClick={(event) => {
@@ -4697,7 +4890,7 @@ export function CallsProvider({ children }) {
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.92 }}
-                      className={`vid-ctrl-btn ${isBtActive ? "is-active-lav" : audioRoute === "speaker" ? "is-active-cream" : ""}`}
+                      className={`vid-ctrl-btn ${isBtActive || isHeadphoneActive ? "is-active-lav" : audioRoute === "speaker" ? "is-active-cream" : ""}`}
                       onClick={handleSpeakerClick}
                       aria-label={
                         hasMultipleOutputs
@@ -4709,9 +4902,17 @@ export function CallsProvider({ children }) {
                       aria-expanded={
                         hasMultipleOutputs ? audioMenuOpen : undefined
                       }
-                      title={isBtActive ? "Bluetooth" : "Audio output"}
+                      title={
+                        isHeadphoneActive
+                          ? "Headphones"
+                          : isBtActive
+                            ? "Bluetooth"
+                            : "Audio output"
+                      }
                     >
-                      {isBtActive ? (
+                      {isHeadphoneActive ? (
+                        <Headphones size={20} />
+                      ) : isBtActive ? (
                         <Bluetooth size={20} />
                       ) : audioRoute === "speaker" ? (
                         <Volume2 size={20} />
@@ -5081,7 +5282,7 @@ export function CallsProvider({ children }) {
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.92 }}
-                        className={`vc-circle-btn ${isBtActive ? "is-active-lav" : audioRoute === "speaker" ? "is-active-cream" : ""}`}
+                        className={`vc-circle-btn ${isBtActive || isHeadphoneActive ? "is-active-lav" : audioRoute === "speaker" ? "is-active-cream" : ""}`}
                         onClick={handleSpeakerClick}
                         aria-label={
                           hasMultipleOutputs
@@ -5093,7 +5294,9 @@ export function CallsProvider({ children }) {
                         aria-expanded={hasMultipleOutputs ? audioMenuOpen : undefined}
                         aria-pressed={audioRoute !== "earpiece"}
                       >
-                        {isBtActive ? (
+                        {isHeadphoneActive ? (
+                          <Headphones size={21} />
+                        ) : isBtActive ? (
                           <Bluetooth size={21} />
                         ) : audioRoute === "speaker" ? (
                           <Volume2 size={22} />
@@ -5101,7 +5304,13 @@ export function CallsProvider({ children }) {
                           <Volume1 size={22} />
                         )}
                       </motion.button>
-                      <span>{isBtActive ? "Bluetooth" : "Speaker"}</span>
+                      <span>
+                        {isHeadphoneActive
+                          ? "Headphones"
+                          : isBtActive
+                            ? "Bluetooth"
+                            : "Speaker"}
+                      </span>
 
                       {renderAudioPopover()}
                     </div>

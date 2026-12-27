@@ -103,7 +103,13 @@ function ServiceWorker() {
   const {
     needRefresh: [needRefresh],
     updateServiceWorker,
-  } = useRegisterSW();
+  } = useRegisterSW({
+    onRegisteredSW(_, reg) {
+      if (isNativeAndroidApp()) {
+        reg?.unregister().catch(() => {});
+      }
+    },
+  });
   const [online, setOnline] = useState(navigator.onLine);
   const [dismissed, setDismissed] = useState(false);
   const [updating, setUpdating] = useState(false);
@@ -153,6 +159,28 @@ function ServiceWorker() {
   }, []);
   useEffect(() => {
     if (!nativeApp) return;
+    // Remove any browser Service Worker & Workbox cache on native APK so updates load bundled assets consistently across all devices
+    const purgeNativeSwCache = async () => {
+      let hadController = Boolean(navigator.serviceWorker?.controller);
+      if ("serviceWorker" in navigator) {
+        try {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+        } catch {}
+      }
+      if ("caches" in window) {
+        try {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+        } catch {}
+      }
+      if (hadController && !sessionStorage.getItem("kit-sw-purged")) {
+        sessionStorage.setItem("kit-sw-purged", "1");
+        window.location.reload();
+      }
+    };
+    purgeNativeSwCache().catch(() => {});
+
     const syncNativeUpdates = () => {
       checkAppUpdate()
         .then((status) => {

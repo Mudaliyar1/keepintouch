@@ -55,12 +55,14 @@ public class ScreenShareService extends Service {
     private static volatile FrameListener listener = null;
     private static volatile boolean serviceActive = false;
     private static volatile ScreenShareService activeInstance = null;
+    private static volatile long currentGeneration = 0L;
 
     public static boolean isActive() {
         return serviceActive;
     }
 
     private MediaProjection mediaProjection;
+    private MediaProjection.Callback projectionCallback;
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
     private HandlerThread captureThread;
@@ -94,6 +96,7 @@ public class ScreenShareService extends Service {
     }
 
     public static void stopSync(Context context) {
+        currentGeneration++;
         listener = null;
         ScreenShareService inst = activeInstance;
         if (inst != null) {
@@ -181,6 +184,7 @@ public class ScreenShareService extends Service {
 
     private void startProjection(int resultCode, Intent data, boolean shareAudio) {
         tearDown(false);
+        final long myGen = ++currentGeneration;
         serviceActive = true;
 
         MediaProjectionManager manager =
@@ -225,13 +229,15 @@ public class ScreenShareService extends Service {
         captureW = Math.max(2, (Math.round(screenW * scale) / 2) * 2);
         captureH = Math.max(2, (Math.round(screenH * scale) / 2) * 2);
 
-        mediaProjection.registerCallback(new MediaProjection.Callback() {
+        projectionCallback = new MediaProjection.Callback() {
             @Override
             public void onStop() {
+                if (myGen != currentGeneration) return;
                 tearDown(true);
                 stopSelf();
             }
-        }, captureHandler);
+        };
+        mediaProjection.registerCallback(projectionCallback, captureHandler);
 
         imageReader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2);
         imageReader.setOnImageAvailableListener(reader -> {
@@ -388,6 +394,10 @@ public class ScreenShareService extends Service {
             imageReader = null;
         }
         if (mediaProjection != null) {
+            if (projectionCallback != null) {
+                try { mediaProjection.unregisterCallback(projectionCallback); } catch (Throwable ignored) {}
+                projectionCallback = null;
+            }
             try { mediaProjection.stop(); } catch (Throwable ignored) {}
             mediaProjection = null;
         }

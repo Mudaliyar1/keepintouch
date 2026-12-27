@@ -18,6 +18,8 @@ import android.media.projection.MediaProjectionManager;
 @CapacitorPlugin(name = "ScreenShare")
 public class ScreenSharePlugin extends Plugin {
 
+    public static volatile boolean requestingScreenCapture = false;
+
     private boolean pendingShareAudio = false;
 
     private final ScreenShareService.FrameListener frameListener =
@@ -62,11 +64,13 @@ public class ScreenSharePlugin extends Plugin {
             call.reject("Screen capture is unavailable on this device", "UNSUPPORTED");
             return;
         }
+        requestingScreenCapture = true;
         startActivityForResult(call, manager.createScreenCaptureIntent(), "handleCaptureResult");
     }
 
     @ActivityCallback
     private void handleCaptureResult(PluginCall call, ActivityResult result) {
+        requestingScreenCapture = false;
         if (call == null) return;
         if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
             call.reject("Screen sharing permission cancelled", "CANCELLED");

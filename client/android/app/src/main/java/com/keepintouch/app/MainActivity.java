@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.util.Rational;
 import android.view.View;
 import android.webkit.CookieManager;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
@@ -95,6 +96,7 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         appForeground = true;
+        ScreenSharePlugin.requestingScreenCapture = false;
         KitBackgroundService.dismissIncomingCall(this);
         CookieManager.getInstance().flush();
         if (KitAuthStore.hasSession(this) && KitAuthStore.isNotificationsEnabled(this)) {
@@ -123,6 +125,15 @@ public class MainActivity extends BridgeActivity {
             WebView webView = getBridge() != null ? getBridge().getWebView() : null;
             if (webView != null) {
                 cm.setAcceptThirdPartyCookies(webView, true);
+                WebSettings ws = webView.getSettings();
+                ws.setDomStorageEnabled(true);
+                ws.setMediaPlaybackRequiresUserGesture(false);
+                long lastCode = KitAuthStore.getBundledVersionCode(this);
+                long curCode = BuildConfig.VERSION_CODE;
+                if (lastCode != curCode) {
+                    webView.clearCache(true);
+                    KitAuthStore.setBundledVersionCode(this, curCode);
+                }
             }
         } catch (Throwable ignored) {}
     }
@@ -215,6 +226,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
+        if (ScreenSharePlugin.requestingScreenCapture) return;
         if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             (CallService.isVideoCallActive() || ScreenShareService.isActive())

@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -53,6 +54,7 @@ public class CallBridgePlugin extends Plugin {
     private volatile boolean callAudioActive = false;
     private final Handler audioHandler = new Handler(Looper.getMainLooper());
     private Object commDeviceListener = null;
+    private Object audioDeviceCallback = null;
     private Object voiceFocusRequest = null;
     private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {};
     private final Runnable enforceAudioRunnable = () -> {
@@ -75,6 +77,7 @@ public class CallBridgePlugin extends Plugin {
         requestVoiceCallFocus();
         setVolumeStreamVoiceCall(true);
         registerCommDeviceListener();
+        registerAudioDeviceCallback();
         setAudioRouteInternal(desiredRoute, AudioManager.MODE_IN_COMMUNICATION);
         scheduleAudioEnforce();
         call.resolve(new JSObject().put("active", true));
@@ -86,6 +89,7 @@ public class CallBridgePlugin extends Plugin {
         desiredRoute = "earpiece";
         audioHandler.removeCallbacksAndMessages(null);
         unregisterCommDeviceListener();
+        unregisterAudioDeviceCallback();
         abandonVoiceCallFocus();
         setVolumeStreamVoiceCall(false);
         CallService.stopCallService(getContext());
@@ -112,6 +116,11 @@ public class CallBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getAudioRoutes(PluginCall call) {
+        call.resolve(buildAudioRoutesSnapshot());
+    }
+
+    @PluginMethod
     public void setSpeaker(PluginCall call) {
         boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", false));
         String route = call.getString("route", speaker ? "speaker" : "earpiece");
@@ -120,6 +129,7 @@ public class CallBridgePlugin extends Plugin {
         requestVoiceCallFocus();
         setVolumeStreamVoiceCall(true);
         registerCommDeviceListener();
+        registerAudioDeviceCallback();
         setAudioRouteInternal(route, AudioManager.MODE_IN_COMMUNICATION);
         scheduleAudioEnforce();
         call.resolve(new JSObject().put("speaker", "speaker".equals(route)).put("route", route));
@@ -487,7 +497,8 @@ public class CallBridgePlugin extends Plugin {
 
             boolean wantsSpeaker = "speaker".equals(route);
             boolean wantsEarpiece = "earpiece".equals(route);
-            boolean wantsBt = !wantsSpeaker && !wantsEarpiece;
+            boolean wantsHeadphones = "headphones".equals(route);
+            boolean wantsBt = !wantsSpeaker && !wantsEarpiece && !wantsHeadphones;
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 // On Android 12+, never mix setSpeakerphoneOn() with setCommunicationDevice(),
@@ -496,15 +507,22 @@ public class CallBridgePlugin extends Plugin {
                 AudioDeviceInfo chosen = null;
                 if (wantsSpeaker) {
                     chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER);
+                } else if (wantsHeadphones) {
+                    chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADSET);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADPHONES);
+                    if (chosen == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_USB_HEADSET);
+                    }
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE);
                 } else if (wantsBt) {
                     chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BLE_HEADSET);
                     if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
                     if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADSET);
                     if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADPHONES);
                 } else {
-                    chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADSET);
+                    chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE);
+                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADSET);
                     if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_WIRED_HEADPHONES);
-                    if (chosen == null) chosen = findDeviceByType(devices, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE);
                 }
                 if (chosen != null) {
                     am.setCommunicationDevice(chosen);
@@ -525,6 +543,86 @@ public class CallBridgePlugin extends Plugin {
         } catch (Exception ignored) {}
     }
 
+    private JSObject buildAudioRoutesSnapshot() {
+        JSObject ret = new JSObject();
+        boolean headphones = false;
+        String headphonesName = "";
+        boolean bluetooth = false;
+        String bluetoothName = "";
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                AudioDeviceInfo[] outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                if (outputs != null) {
+                    for (AudioDeviceInfo d : outputs) {
+                        int type = d.getType();
+                        CharSequence pName = d.getProductName();
+                        String label = pName != null ? pName.toString().trim() : "";
+                        if (
+                            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET)
+                        ) {
+                            headphones = true;
+                            if (headphonesName.isEmpty() && !label.isEmpty()) {
+                                headphonesName = label;
+                            }
+                        } else if (
+                            type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+                        ) {
+                            bluetooth = true;
+                            if (bluetoothName.isEmpty() && !label.isEmpty()) {
+                                bluetoothName = label;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        ret.put("headphones", headphones);
+        ret.put("headphonesName", headphonesName.isEmpty() ? "Headphones" : headphonesName);
+        ret.put("bluetooth", bluetooth);
+        ret.put("bluetoothName", bluetoothName.isEmpty() ? "Bluetooth" : bluetoothName);
+        return ret;
+    }
+
+    private void registerAudioDeviceCallback() {
+        if (audioDeviceCallback != null) return;
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            AudioDeviceCallback cb = new AudioDeviceCallback() {
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                    notifyListeners("audioDevicesChanged", buildAudioRoutesSnapshot());
+                }
+
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    notifyListeners("audioDevicesChanged", buildAudioRoutesSnapshot());
+                }
+            };
+            am.registerAudioDeviceCallback(cb, audioHandler);
+            audioDeviceCallback = cb;
+        } catch (Exception ignored) {}
+    }
+
+    private void unregisterAudioDeviceCallback() {
+        if (audioDeviceCallback == null) return;
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.unregisterAudioDeviceCallback((AudioDeviceCallback) audioDeviceCallback);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            audioDeviceCallback = null;
+        }
+    }
+
     private AudioDeviceInfo findDeviceByType(List<AudioDeviceInfo> devices, int targetType) {
         if (devices == null) return null;
         for (AudioDeviceInfo d : devices) {
@@ -537,6 +635,7 @@ public class CallBridgePlugin extends Plugin {
     protected void handleOnDestroy() {
         audioHandler.removeCallbacksAndMessages(null);
         unregisterCommDeviceListener();
+        unregisterAudioDeviceCallback();
         if (!CallService.isCallActive()) {
             callAudioActive = false;
             desiredRoute = "earpiece";
