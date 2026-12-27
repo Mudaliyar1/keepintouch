@@ -22,7 +22,6 @@ import {
   connected,
   directConversation,
   emitUser,
-  hasActiveUserStream,
   isUserOnlineAnywhere,
   notify,
   requireMember,
@@ -265,30 +264,17 @@ export async function sendMessage(user, input) {
     user: { $ne: user.id },
     muted: { $ne: true },
   });
-  const streamDeliveredIds = [];
   await Promise.allSettled(
-    members.map(async (member) => {
-      if (hasActiveUserStream(member.user)) {
-        streamDeliveredIds.push(member.user);
-      }
-      await notify(
+    members.map((member) =>
+      notify(
         member.user,
         conversation.type === "group" ? "group" : "personal",
         `New message from ${user.name}`,
         `/app/chats/${conversation.id}`,
         data.text || "Attachment",
-      );
-    }),
+      ),
+    ),
   );
-  if (streamDeliveredIds.length) {
-    const streamUsers = await User.find({
-      _id: { $in: streamDeliveredIds },
-      status: "active",
-    });
-    await Promise.allSettled(
-      streamUsers.map((recipient) => recordReceipts(recipient, [message], false)),
-    );
-  }
   return {
     ...row,
     receipts: [],

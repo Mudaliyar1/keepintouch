@@ -26,7 +26,7 @@ cloudinary.config({
 export const mediaRouter = express.Router();
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: env.MAX_UPLOAD_MB * 1024 * 1024, files: 1, fields: 3 },
+  limits: { fileSize: env.MAX_UPLOAD_MB * 1024 * 1024, files: 1, fields: 6 },
 });
 const types = {
   jpg: ["image", "image/jpeg", 10],
@@ -99,17 +99,30 @@ mediaRouter.post(
       .basename(req.file.originalname.replaceAll("\\", "/"))
       .replace(/[\x00-\x1f<>"']/g, "_")
       .slice(-160);
-    const extension = path.extname(filename).slice(1).toLowerCase();
-    const type = types[extension];
-    const config = (await Setting.findOne({ key: "uploads" }))?.value || {};
-    if (
-      !type ||
-      (Array.isArray(config.types) && !config.types.includes(extension))
-    )
-      fail(415, "Unsupported file type");
     const detected = await fileTypeFromBuffer(req.file.buffer).catch(
       () => null,
     );
+    let extension = path.extname(filename).slice(1).toLowerCase();
+    if (!extension && category === "voice") {
+      if (detected?.ext === "mp4" || req.file.mimetype?.includes("mp4")) {
+        extension = "m4a";
+      } else if (detected?.ext === "ogg" || detected?.ext === "opus") {
+        extension = detected.ext;
+      } else {
+        extension = "webm";
+      }
+    }
+    const type = types[extension];
+    const config = (await Setting.findOne({ key: "uploads" }))?.value || {};
+    const voiceExtensions = new Set(["webm", "ogg", "opus", "m4a", "mp3", "wav"]);
+    if (
+      !type ||
+      (category !== "voice" &&
+        Array.isArray(config.types) &&
+        !config.types.includes(extension)) ||
+      (category === "voice" && !voiceExtensions.has(extension))
+    )
+      fail(415, "Unsupported file type");
     if (extension === "txt") {
       if (detected || req.file.buffer.includes(0))
         fail(415, "Invalid text document");
@@ -118,9 +131,10 @@ mediaRouter.post(
       !(
         detected.mime === type[1] ||
         (extension === "jpeg" && detected.ext === "jpg") ||
-        (extension === "opus" && detected.ext === "opus") ||
-        (extension === "m4a" && detected.ext === "m4a") ||
-        (extension === "webm" && detected.ext === "webm") ||
+        (extension === "opus" && ["opus", "ogg"].includes(detected.ext)) ||
+        (extension === "m4a" &&
+          ["m4a", "mp4", "aac"].includes(detected.ext)) ||
+        (extension === "webm" && ["webm", "mkv"].includes(detected.ext)) ||
         (extension === "ogg" && ["ogg", "opus"].includes(detected.ext))
       )
     )

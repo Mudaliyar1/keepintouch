@@ -47,6 +47,7 @@ export function VoiceRecorder({
   const barRefs = useRef([]);
   const recordedSamplesRef = useRef([]);
   const lastSampleAtRef = useRef(0);
+  const startedAtRef = useRef(0);
   const previewAudioRef = useRef(null);
   const mountedRef = useRef(true);
 
@@ -239,9 +240,15 @@ export function VoiceRecorder({
       stream.current = mediaStream;
       const mime = [
         "audio/webm;codecs=opus",
+        "audio/webm",
         "audio/ogg;codecs=opus",
+        "audio/ogg",
         "audio/mp4",
-      ].find((value) => MediaRecorder.isTypeSupported(value));
+      ].find(
+        (value) =>
+          typeof MediaRecorder !== "undefined" &&
+          MediaRecorder.isTypeSupported?.(value),
+      );
       recorder.current = new MediaRecorder(
         mediaStream,
         mime ? { mimeType: mime } : {},
@@ -249,6 +256,7 @@ export function VoiceRecorder({
       chunks.current = [];
       cancelled.current = false;
       sendOnStop.current = false;
+      startedAtRef.current = Date.now();
 
       recorder.current.ondataavailable = (event) => {
         if (event.data && event.data.size > 0) chunks.current.push(event.data);
@@ -256,8 +264,11 @@ export function VoiceRecorder({
       recorder.current.onstop = () => {
         const shouldCancel = cancelled.current;
         const shouldSend = sendOnStop.current;
-        const mimeType = recorder.current?.mimeType || "audio/webm";
         const recorded = [...chunks.current];
+        const actualSeconds = Math.max(
+          1,
+          Math.round((Date.now() - (startedAtRef.current || Date.now())) / 1000),
+        );
         const snapshotBars = resampleBars(recordedSamplesRef.current, BAR_COUNT);
         stopMeter();
         stopTracks();
@@ -271,8 +282,8 @@ export function VoiceRecorder({
           return;
         }
 
-        const rawMime = recorder.current?.mimeType || "audio/webm";
-        const ext = rawMime.includes("mp4")
+        const rawMime = (recorder.current?.mimeType || mime || "audio/webm").toLowerCase();
+        const ext = rawMime.includes("mp4") || rawMime.includes("aac") || rawMime.includes("m4a")
           ? "m4a"
           : rawMime.includes("ogg")
             ? "ogg"
@@ -292,13 +303,14 @@ export function VoiceRecorder({
         setWaveBars(snapshotBars);
 
         if (shouldSend) {
-          uploadFile(voiceFile, elapsed);
+          uploadFile(voiceFile, actualSeconds);
         } else {
+          setElapsed(actualSeconds);
           setFile(voiceFile);
         }
       };
 
-      recorder.current.start();
+      recorder.current.start(250);
       setElapsed(0);
       setRecording(true);
       startMeter(mediaStream);

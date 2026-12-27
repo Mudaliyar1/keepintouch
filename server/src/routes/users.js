@@ -570,25 +570,42 @@ userRouter.get("/stream", async (req, res) => {
   res.flushHeaders?.();
   res.write(": connected\n\n");
   const unregister = registerUserStream(req.user.id, req.session.id, res);
-  const ping = setInterval(() => {
+  let closed = false;
+  let ping;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(ping);
+    unregister();
+  };
+  ping = setInterval(() => {
     try {
-      res.write(": ping\n\n");
-    } catch {}
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return;
+      }
+      const ok = res.write(": ping\n\n");
+      if (ok === false) {
+        res.once("error", cleanup);
+      }
+    } catch {
+      cleanup();
+    }
   }, 25_000);
   ping.unref?.();
   try {
-    await syncPendingDeliveriesForUser(req.user);
+    if (!closed && !req.destroyed && !res.writableEnded) {
+      await syncPendingDeliveriesForUser(req.user);
+    }
     const activeIncoming = await findActiveIncomingCallForUser(req.user.id);
-    if (activeIncoming) {
+    if (!closed && activeIncoming && !res.writableEnded) {
       res.write(
         `event: call:incoming\ndata: ${JSON.stringify(activeIncoming)}\n\n`,
       );
     }
   } catch {}
-  req.on("close", () => {
-    clearInterval(ping);
-    unregister();
-  });
+  req.on("close", cleanup);
+  res.on("error", cleanup);
 });
 
 userRouter.post("/delivered", async (req, res) => {

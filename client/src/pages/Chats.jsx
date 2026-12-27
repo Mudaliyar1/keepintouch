@@ -1074,8 +1074,14 @@ export function Chats({ groupsOnly = false }) {
         const form = new FormData();
         form.append("conversation", id);
         form.append("category", "voice");
-        form.append("file", value);
-        const result = await request("post", "/media", form);
+        form.append(
+          "file",
+          value,
+          value.name || `voice-note-${Date.now()}.webm`,
+        );
+        const result = await request("post", "/media", form, {
+          timeout: 60000,
+        });
         const mediaPayload = {
           ...result,
           category: "voice",
@@ -1085,19 +1091,12 @@ export function Chats({ groupsOnly = false }) {
           mime: result.mime?.startsWith("audio/") ? result.mime : audioMime,
           mimeType: audioMime,
         };
-        const saved = await emit("message:send", {
+        const saved = await sendPayload({
           conversation: id,
           clientId,
           text: "",
           media: result._id || result,
           ...(replyId && { replyTo: replyId }),
-        }).catch(async () => {
-          return request("post", `/chat/${id}/messages`, {
-            clientId,
-            text: "",
-            media: result._id || result,
-            ...(replyId && { replyTo: replyId }),
-          });
         });
 
         updateMessages((old) =>
