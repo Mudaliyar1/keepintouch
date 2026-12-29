@@ -590,6 +590,12 @@ function Runtime() {
     appleIcon.href = hasCustomLogo
       ? `${baseOrigin}/api/public/brand-icon/192?v=${logoTag}`
       : "/icon-192.png";
+    if (!isNativeAndroidApp()) {
+      const manifestEl = document.querySelector('link[rel="manifest"]');
+      if (manifestEl) {
+        manifestEl.href = `/manifest.webmanifest?v=${logoTag}`;
+      }
+    }
     let robots = document.querySelector('meta[name="robots"]');
     if (!robots) {
       robots = document.createElement("meta");

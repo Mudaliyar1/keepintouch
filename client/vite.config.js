@@ -73,32 +73,16 @@ export default defineConfig({
       srcDir: "src",
       filename: "sw.js",
       devOptions: { enabled: true, type: "module", suppressWarnings: true },
-      injectManifest: { globPatterns: ["**/*.{js,css,html,png,svg,woff2}"] },
-      manifest: {
-        name: "Kit",
-        short_name: "Kit",
-        description: "Stay close, no matter the distance.",
-        theme_color: "#110b09",
-        background_color: "#110b09",
-        display: "standalone",
-        id: "/",
-        start_url: "/app/chats",
-        scope: "/",
-        icons: [
-          { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
-          {
-            src: "/icon-512.png",
-            sizes: "512x512",
-            type: "image/png",
-            purpose: "any maskable",
-          },
-        ],
+      injectManifest: {
+        globPatterns: ["**/*.{js,css,html,png,svg,woff2}"],
       },
+      manifest: false,
     }),
   ],
   server: {
     proxy: {
       "/api": apiProxy(false),
+      "/manifest.webmanifest": apiProxy(false),
       "/sitemap.xml": apiProxy(false),
       "/socket.io": apiProxy(true),
     },
