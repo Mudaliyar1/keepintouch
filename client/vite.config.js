@@ -1,19 +1,45 @@
 import { readFileSync } from "node:fs";
-import { defineConfig } from "vite";
+import { createLogger, defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 const pkg = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf8"),
 );
 const apiTarget = `http://127.0.0.1:${process.env.PORT || 4000}`;
+const transientProxyCodes = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "ERR_STREAM_DESTROYED",
+]);
+const isTransientProxyError = (err) => {
+  const code = err?.code || err?.errors?.[0]?.code;
+  if (transientProxyCodes.has(code)) return true;
+  const msg = String(err?.message || "");
+  return /(ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE)/.test(msg);
+};
+const baseLogger = createLogger();
+const customLogger = {
+  ...baseLogger,
+  error(msg, options) {
+    if (
+      /proxy (socket )?error/i.test(String(msg || "")) &&
+      (isTransientProxyError(options?.error) ||
+        /(ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE)/.test(String(msg || "")))
+    ) {
+      return;
+    }
+    baseLogger.error(msg, options);
+  },
+};
 const apiProxy = (ws = false) => ({
   target: apiTarget,
   changeOrigin: true,
   ws,
   configure: (proxy) => {
     proxy.on("error", (err, _req, res) => {
-      const code = err?.code || err?.errors?.[0]?.code;
-      if (["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(code)) {
+      if (isTransientProxyError(err)) {
         if (res && !res.headersSent && typeof res.writeHead === "function") {
           res.writeHead(503, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "API starting…" }));
@@ -26,11 +52,15 @@ const apiProxy = (ws = false) => ({
       proxy.on("proxyReqWs", (_proxyReq, _req, socket) => {
         socket.on("error", () => {});
       });
+      proxy.on("close", (_res, socket) => {
+        socket?.on?.("error", () => {});
+      });
     }
   },
 });
 
 export default defineConfig({
+  customLogger,
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version || "1.0.0"),
   },
