@@ -34,6 +34,32 @@ function isPng(buffer) {
   );
 }
 
+function buildCloudinarySizedIconUrl(rawUrl, size, pad = false) {
+  const clean = String(rawUrl || "").trim();
+  const match =
+    /^(https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\/)(.*)$/i.exec(
+      clean,
+    );
+  if (!match) return "";
+  const prefix = match[1];
+  const rest = match[2];
+  const inner = pad ? Math.max(16, Math.round(size * 0.68)) : size;
+  const transform = pad
+    ? `w_${inner},h_${inner},c_fit/w_${size},h_${size},c_lpad,b_transparent,f_png`
+    : `w_${size},h_${size},c_pad,b_transparent,f_png`;
+  return `${prefix}${transform}/${rest}`;
+}
+
+async function fetchIconPng(origin, rawLogo, size, pad = false) {
+  const directUrl = buildCloudinarySizedIconUrl(rawLogo, size, pad);
+  if (directUrl) {
+    const directPng = await fetchPng(directUrl);
+    if (directPng) return directPng;
+  }
+  const apiUrl = `${origin}/api/public/brand-icon/${size}${pad ? "?pad=1" : ""}`;
+  return fetchPng(apiUrl);
+}
+
 async function fetchPng(url) {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(12_000),
@@ -104,7 +130,8 @@ async function main() {
 
   const targets = [
     {
-      url: `${origin}/api/public/brand-icon/192`,
+      size: 192,
+      pad: false,
       files: [
         path.join(clientDir, "public/icon-192.png"),
         path.join(clientDir, "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"),
@@ -112,63 +139,73 @@ async function main() {
       ],
     },
     {
-      url: `${origin}/api/public/brand-icon/512`,
+      size: 512,
+      pad: false,
       files: [path.join(clientDir, "public/icon-512.png")],
     },
     {
-      url: `${origin}/api/public/brand-icon/48`,
+      size: 48,
+      pad: false,
       files: [
         path.join(clientDir, "android/app/src/main/res/mipmap-mdpi/ic_launcher.png"),
         path.join(clientDir, "android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png"),
       ],
     },
     {
-      url: `${origin}/api/public/brand-icon/72`,
+      size: 72,
+      pad: false,
       files: [
         path.join(clientDir, "android/app/src/main/res/mipmap-hdpi/ic_launcher.png"),
         path.join(clientDir, "android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png"),
       ],
     },
     {
-      url: `${origin}/api/public/brand-icon/96`,
+      size: 96,
+      pad: false,
       files: [
         path.join(clientDir, "android/app/src/main/res/mipmap-xhdpi/ic_launcher.png"),
         path.join(clientDir, "android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png"),
       ],
     },
     {
-      url: `${origin}/api/public/brand-icon/144`,
+      size: 144,
+      pad: false,
       files: [
         path.join(clientDir, "android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png"),
         path.join(clientDir, "android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png"),
       ],
     },
     {
-      url: `${origin}/api/public/brand-icon/108?pad=1`,
+      size: 108,
+      pad: true,
       files: [path.join(clientDir, "android/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png")],
     },
     {
-      url: `${origin}/api/public/brand-icon/162?pad=1`,
+      size: 162,
+      pad: true,
       files: [path.join(clientDir, "android/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png")],
     },
     {
-      url: `${origin}/api/public/brand-icon/216?pad=1`,
+      size: 216,
+      pad: true,
       files: [path.join(clientDir, "android/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png")],
     },
     {
-      url: `${origin}/api/public/brand-icon/324?pad=1`,
+      size: 324,
+      pad: true,
       files: [path.join(clientDir, "android/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png")],
     },
     {
-      url: `${origin}/api/public/brand-icon/432?pad=1`,
+      size: 432,
+      pad: true,
       files: [path.join(clientDir, "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png")],
     },
   ];
 
   let updatedCount = 0;
   await Promise.all(
-    targets.map(async ({ url, files }) => {
-      const png = await fetchPng(url);
+    targets.map(async ({ size, pad, files }) => {
+      const png = await fetchIconPng(origin, customLogo, size, pad);
       if (!png) return;
       for (const dest of files) {
         if (fs.existsSync(path.dirname(dest))) {

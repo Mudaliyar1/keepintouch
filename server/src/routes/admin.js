@@ -376,11 +376,11 @@ function buildCloudinarySizedIconUrl(
   if (favicon) {
     const inner = Math.max(16, Math.round(size * 0.78));
     const radius = Math.max(4, Math.round(size * 0.22));
-    return `${prefix}w_${inner},h_${inner},c_contain/w_${size},h_${size},c_lpad,b_transparent,r_${radius},f_png/${rest}`;
+    return `${prefix}w_${inner},h_${inner},c_fit/w_${size},h_${size},c_lpad,b_transparent,r_${radius},f_png/${rest}`;
   }
   const inner = pad ? Math.max(16, Math.round(size * 0.68)) : size;
   const transform = pad
-    ? `w_${inner},h_${inner},c_contain/w_${size},h_${size},c_lpad,b_transparent,f_png`
+    ? `w_${inner},h_${inner},c_fit/w_${size},h_${size},c_lpad,b_transparent,f_png`
     : `w_${size},h_${size},c_pad,b_transparent,f_png`;
   return `${prefix}${transform}/${rest}`;
 }
