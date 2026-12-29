@@ -70,8 +70,8 @@ self.addEventListener("push", (event) => {
       const isRingingCall = kind === "calls" && !/missed/i.test(title || "");
       await self.registration.showNotification(title || "Keep in Touch", {
         body,
-        icon: "/icon-192.png",
-        badge: "/icon-192.png",
+        icon: "/api/public/brand-icon/192",
+        badge: "/api/public/brand-icon/192",
         tag: tag || (kind === "calls" ? "kit-call" : target),
         renotify: true,
         requireInteraction: isRingingCall,

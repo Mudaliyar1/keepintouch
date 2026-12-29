@@ -48,6 +48,7 @@ import {
   syncPendingDeliveriesForUser,
 } from "./chat.js";
 import { consumeChallenge, issueChallenge } from "./auth.js";
+import { recordAudit } from "../services/audit.js";
 import { env } from "../config.js";
 
 export const userRouter = express.Router();
@@ -91,6 +92,10 @@ const profile = z.object({
 userRouter.get("/me", (req, res) => res.json(pickUser(req.user)));
 userRouter.patch("/me", async (req, res) => {
   const { privacy, notifications, ...data } = profile.parse(req.body);
+  const prevUsername = req.user.username;
+  const prevPhone = req.user.phone;
+  const prevName = req.user.name;
+  const prevAbout = req.user.about;
   if (data.phone) {
     recent(req);
     req.user.phoneVerified = false;
@@ -99,6 +104,55 @@ userRouter.patch("/me", async (req, res) => {
   if (privacy) Object.assign(req.user.privacy, privacy);
   if (notifications) Object.assign(req.user.notifications, notifications);
   await req.user.save();
+  if (data.username && data.username !== prevUsername) {
+    await recordAudit({
+      req,
+      category: "account",
+      action: "username changed",
+      target: req.user.id,
+      reason: `@${prevUsername} -> @${req.user.username}`,
+    });
+  }
+  if (data.phone && data.phone !== prevPhone) {
+    await recordAudit({
+      req,
+      category: "account",
+      action: "phone changed",
+      target: req.user.id,
+      reason: `${prevPhone} -> ${req.user.phone}`,
+    });
+  }
+  if (
+    (data.name && data.name !== prevName) ||
+    (data.about !== undefined && data.about !== prevAbout)
+  ) {
+    await recordAudit({
+      req,
+      category: "account",
+      action: "profile updated",
+      target: req.user.id,
+      reason: `updated ${[
+        data.name && data.name !== prevName ? "name" : "",
+        data.about !== undefined && data.about !== prevAbout ? "about" : "",
+      ]
+        .filter(Boolean)
+        .join(", ")}`,
+    });
+  }
+  if (privacy || notifications) {
+    await recordAudit({
+      req,
+      category: "account",
+      action: "preferences updated",
+      target: req.user.id,
+      reason: [
+        privacy ? "privacy" : "",
+        notifications ? "notifications" : "",
+      ]
+        .filter(Boolean)
+        .join(", "),
+    });
+  }
   emitUser(req.user.id, "profile", pickUser(req.user));
   res.json(pickUser(req.user));
 });
@@ -116,8 +170,16 @@ userRouter.post("/email/verify", async (req, res) => {
     .regex(/^\d{6}$/)
     .parse(req.body.code);
   const challenge = await consumeChallenge(req.user, "email-change", code);
+  const prevEmail = req.user.email;
   req.user.email = challenge.address;
   await req.user.save();
+  await recordAudit({
+    req,
+    category: "account",
+    action: "email changed",
+    target: req.user.id,
+    reason: `${prevEmail} -> ${req.user.email}`,
+  });
   res.json(pickUser(req.user));
 });
 userRouter.post("/password", async (req, res) => {
@@ -134,6 +196,13 @@ userRouter.post("/password", async (req, res) => {
   await PushSubscription.deleteMany({
     user: req.user.id,
     session: { $ne: req.session.id },
+  });
+  await recordAudit({
+    req,
+    category: "account",
+    action: "password changed",
+    target: req.user.id,
+    reason: "password updated and other sessions revoked",
   });
   res.json({ success: true });
 });
@@ -166,6 +235,13 @@ userRouter.delete("/sessions/:id", async (req, res) => {
   );
   await PushSubscription.deleteMany({ session: id, user: req.user.id });
   emitSession(id, "session:revoked");
+  await recordAudit({
+    req,
+    category: "auth",
+    action: "session revoked",
+    target: id,
+    reason: `revoked device session (${targetSession?.device || "device"})`,
+  });
   res.json({ success: true });
 });
 export async function deleteAccount(user) {
@@ -195,7 +271,16 @@ export async function deleteAccount(user) {
 userRouter.delete("/me", async (req, res) => {
   recent(req);
   z.literal("DELETE").parse(req.body.confirmation);
+  const prevUsername = req.user.username;
+  const prevEmail = req.user.email;
   await deleteAccount(req.user);
+  await recordAudit({
+    req,
+    category: "account",
+    action: "account deleted",
+    target: req.user.id,
+    reason: `self-deleted (@${prevUsername}, ${prevEmail})`,
+  });
   res.json({ success: true });
 });
 userRouter.get("/search", async (req, res) => {

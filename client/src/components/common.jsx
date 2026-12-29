@@ -55,23 +55,49 @@ function KitMark() {
   );
 }
 
-export function Brand({ small = false, link = true }) {
-  const brand = useSelector((state) => state.settings.brand);
-  const label =
-    brand?.name &&
-    brand.name !== "Keep in Touch" &&
-    brand.name !== "Kint"
-      ? brand.name
-      : "Kit";
+export function Brand({ small = false, link = true, previewBrand = null }) {
+  const storedBrand = useSelector((state) => state.settings.brand);
+  const brand = previewBrand || storedBrand;
+  const hasExplicitName = Boolean(
+    brand && Object.prototype.hasOwnProperty.call(brand, "name"),
+  );
+  const label = brand?.name?.trim() || (hasExplicitName ? "" : "Kit");
+  const ariaLabel = label || "Keep in Touch";
   const hasCustomLogo = Boolean(brand?.logo && brand.logo !== "/mark.svg");
+  const pos = ["left", "center", "right", "top", "bottom"].includes(
+    brand?.logoPosition,
+  )
+    ? brand.logoPosition
+    : "left";
+  const w = Math.max(16, Math.min(240, Number(brand?.logoWidth || 34)));
+  const h = Math.max(16, Math.min(160, Number(brand?.logoHeight || 34)));
+  const ox = Math.max(-120, Math.min(120, Number(brand?.logoOffsetX || 0)));
+  const oy = Math.max(-80, Math.min(80, Number(brand?.logoOffsetY || 0)));
+  const markSizeStyle = small
+    ? undefined
+    : { width: `${w}px`, height: `${h}px` };
+  const markWrapStyle = small
+    ? undefined
+    : {
+        ...markSizeStyle,
+        ...(ox || oy ? { transform: `translate(${ox}px, ${oy}px)` } : {}),
+      };
+  const markEl = hasCustomLogo ? (
+    <img
+      className="brand-mark-img"
+      src={brand.logo}
+      alt=""
+      style={markSizeStyle}
+    />
+  ) : (
+    <KitMark />
+  );
   const content = (
     <>
-      {hasCustomLogo ? (
-        <img className="brand-mark-img" src={brand.logo} alt="" />
-      ) : (
-        <KitMark />
-      )}
-      {!small && (
+      <span className="brand-mark-wrap" style={markWrapStyle}>
+        {markEl}
+      </span>
+      {!small && label && (
         <span className="brand-wordmark">
           {label}
           <span className="brand-dot" aria-hidden="true" />
@@ -79,14 +105,15 @@ export function Brand({ small = false, link = true }) {
       )}
     </>
   );
+  const cls = `brand brand-pos-${pos}${link ? "" : " brand-static"}`;
   if (!link)
     return (
-      <div className="brand brand-static" aria-label={label}>
+      <div className={cls} aria-label={ariaLabel}>
         {content}
       </div>
     );
   return (
-    <Link className="brand" to="/" aria-label={label}>
+    <Link className={cls} to="/" aria-label={ariaLabel}>
       {content}
     </Link>
   );
@@ -486,3 +513,146 @@ export const dateText = (value) =>
         timeStyle: "short",
       })
     : "—";
+
+function renderInlineMarkdown(text = "") {
+  const tokens = String(text).split(
+    /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g,
+  );
+  return tokens.map((part, idx) => {
+    if (!part) return null;
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return <em key={idx}>{part.slice(1, -1)}</em>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
+    if (linkMatch) {
+      const [, label, rawHref] = linkMatch;
+      const href = rawHref.trim();
+      const safe =
+        href.startsWith("/") ||
+        /^https?:\/\//i.test(href) ||
+        href.startsWith("mailto:");
+      if (safe) {
+        return href.startsWith("/") ? (
+          <Link key={idx} to={href}>
+            {label}
+          </Link>
+        ) : (
+          <a key={idx} href={href} target="_blank" rel="noreferrer">
+            {label}
+          </a>
+        );
+      }
+      return label;
+    }
+    return part;
+  });
+}
+
+export function MarkdownView({ content = "", className = "" }) {
+  const lines = String(content || "").replace(/\r\n/g, "\n").split("\n");
+  const blocks = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    if (line.trim().startsWith("```")) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push(
+        <pre key={`code-${blocks.length}`} className="md-code-block">
+          <code>{codeLines.join("\n")}</code>
+        </pre>,
+      );
+      continue;
+    }
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      const Tag = level === 1 ? "h2" : level === 2 ? "h3" : "h4";
+      blocks.push(
+        <Tag key={`h-${blocks.length}`}>{renderInlineMarkdown(heading[2])}</Tag>,
+      );
+      i++;
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})$/.test(line.trim())) {
+      blocks.push(<hr key={`hr-${blocks.length}`} />);
+      i++;
+      continue;
+    }
+    if (line.trim().startsWith(">")) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      blocks.push(
+        <blockquote key={`bq-${blocks.length}`}>
+          {quoteLines.map((q, qi) => (
+            <p key={qi}>{renderInlineMarkdown(q)}</p>
+          ))}
+        </blockquote>,
+      );
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*]\s+/, ""));
+        i++;
+      }
+      blocks.push(
+        <ul key={`ul-${blocks.length}`}>
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+        i++;
+      }
+      blocks.push(
+        <ol key={`ol-${blocks.length}`}>
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineMarkdown(item)}</li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,4}\s+|```|>\s?|\s*[-*]\s+|\s*\d+\.\s+|(-{3,}|\*{3,})$)/.test(
+        lines[i],
+      )
+    ) {
+      para.push(lines[i]);
+      i++;
+    }
+    blocks.push(
+      <p key={`p-${blocks.length}`}>{renderInlineMarkdown(para.join(" "))}</p>,
+    );
+  }
+  return <div className={`md-content ${className}`.trim()}>{blocks}</div>;
+}

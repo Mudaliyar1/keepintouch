@@ -5,13 +5,13 @@ import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import { env } from "../config.js";
 import {
-  Audit,
   Challenge,
   Session,
   Setting,
   User,
   PushSubscription,
 } from "../models.js";
+import { recordAudit } from "../services/audit.js";
 import {
   accessToken,
   auth,
@@ -214,6 +214,14 @@ authRouter.post("/register", limiter, async (req, res) => {
     termsAcceptedAt: new Date(),
   });
   await issueChallenge(user, "registration");
+  await recordAudit({
+    req,
+    actor: user.id,
+    category: "auth",
+    action: "user registered",
+    target: user.id,
+    reason: `email: ${user.email}, username: @${user.username}`,
+  });
   res.status(201).json({ message: "Check your email for a verification code" });
 });
 authRouter.post("/verify", otpLimiter, async (req, res) => {
@@ -234,6 +242,14 @@ authRouter.post("/verify", otpLimiter, async (req, res) => {
   await consumeChallenge(user, "registration", data.code);
   user.emailVerified = true;
   await user.save();
+  await recordAudit({
+    req,
+    actor: user.id,
+    category: "auth",
+    action: "account verified",
+    target: user.id,
+    reason: `email verified (${user.email})`,
+  });
   res.json(await newSession(user, req, res, data.pwa || data.apk, data.pwa || data.apk, data.apk));
 });
 authRouter.post("/resend", otpLimiter, async (req, res) => {
@@ -273,8 +289,15 @@ authRouter.post("/login", limiter, accountLoginLimiter, async (req, res) => {
   if (!user || !valid) fail(401, "Invalid login details");
   if (user.status !== "active") fail(403, "Account restricted");
   if (!user.emailVerified) fail(403, "Verify your email before signing in");
-  if (user.role === "admin")
-    await Audit.create({ actor: user.id, action: "admin login" });
+  const platform = data.apk ? "apk" : data.pwa ? "pwa" : "website";
+  await recordAudit({
+    req,
+    actor: user.id,
+    category: "auth",
+    action: user.role === "admin" ? "admin login" : "user login",
+    target: user.id,
+    reason: `signed in via ${platform}`,
+  });
   res.json(await newSession(user, req, res, data.remember, data.pwa, data.apk));
 });
 const refreshLimiter = rateLimit({
@@ -405,11 +428,27 @@ authRouter.post("/reset", otpLimiter, async (req, res) => {
     "Your Keep in Touch password was updated and existing sessions have been revoked.",
     "security",
   ).catch(() => {});
+  await recordAudit({
+    req,
+    actor: user.id,
+    category: "account",
+    action: "password reset",
+    target: user.id,
+    reason: "password updated via recovery code",
+  });
   res.json({ message: "Password updated. Sign in again." });
 });
 authRouter.post("/logout", auth, async (req, res) => {
   await Session.updateOne({ _id: req.session.id }, { revokedAt: new Date() });
   await PushSubscription.deleteMany({ session: req.session.id });
+  await recordAudit({
+    req,
+    actor: req.user.id,
+    category: "auth",
+    action: req.user.role === "admin" ? "admin logout" : "user logout",
+    target: req.user.id,
+    reason: `signed out (session ${req.session.id})`,
+  });
   res.clearCookie("kit_refresh", cookie).json({ success: true });
 });
 authRouter.post("/logout-all", auth, async (req, res) => {
@@ -423,6 +462,14 @@ authRouter.post("/logout-all", auth, async (req, res) => {
       ? { user: req.user.id }
       : { user: req.user.id, session: { $in: targetIds } },
   );
+  await recordAudit({
+    req,
+    actor: req.user.id,
+    category: "auth",
+    action: "logout all sessions",
+    target: req.user.id,
+    reason: `revoked ${targetIds.length} active session(s)`,
+  });
   res.clearCookie("kit_refresh", cookie).json({ success: true });
 });
 authRouter.post("/reauthenticate", auth, limiter, async (req, res) => {

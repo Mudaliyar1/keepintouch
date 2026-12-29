@@ -17,6 +17,7 @@ import {
   ChevronRight,
   Copy,
   Laptop,
+  LayoutDashboard,
   Info,
   Lock,
   LogOut,
@@ -136,6 +137,16 @@ export function WorkspaceLayout() {
           })}
         </nav>
         <div className="rail-bottom">
+          {user?.role === "admin" && (
+            <Link
+              to="/admin/overview"
+              className="dark-circle-btn"
+              aria-label="Admin dashboard"
+              title="Admin dashboard"
+            >
+              <LayoutDashboard size={17} />
+            </Link>
+          )}
           <InstallButton compact className="rail-install" />
           <Link to="/app/profile" title="Profile" className="rail-avatar-link">
             <Avatar person={user} size={36} />
@@ -1444,6 +1455,22 @@ export function UserSettings() {
                 className="kit-settings-list"
                 aria-label="Settings sections"
               >
+                {user?.role === "admin" && (
+                  <button
+                    type="button"
+                    className="kit-settings-row"
+                    onClick={() => navigate("/admin/overview")}
+                  >
+                    <span className="kit-settings-row-icon">
+                      <LayoutDashboard size={21} strokeWidth={1.85} />
+                    </span>
+                    <span className="kit-settings-row-copy">
+                      <strong>Admin dashboard</strong>
+                      <small>Open platform management &amp; controls</small>
+                    </span>
+                    <ChevronRight size={18} className="kit-settings-chevron" />
+                  </button>
+                )}
                 {settingsSections.map(([key, title, subtitle, Icon]) => (
                   <button
                     key={key}

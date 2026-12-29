@@ -43,6 +43,7 @@ import {
   Busy,
   Field,
   InstallButton,
+  MarkdownView,
   ThemeSelect,
 } from "../components/common";
 import { AmbientHero } from "../components/AmbientHero";
@@ -109,12 +110,32 @@ const faq = [
   ],
 ];
 
+const builtInPolicySlugs = new Set([
+  "privacy",
+  "terms",
+  "guidelines",
+  "cookies",
+]);
+
 export function PublicLayout() {
   const [menu, setMenu] = useState(false);
   const settings = useSelector((state) => state.settings);
   const location = useLocation();
   const isHome = location.pathname === "/";
   useEffect(() => setMenu(false), [location.pathname]);
+  const legalFooterItems = Array.isArray(settings.policies)
+    ? settings.policies.map((item) => [
+        item.title,
+        builtInPolicySlugs.has(item.slug)
+          ? `/${item.slug}`
+          : `/legal/${item.slug}`,
+      ])
+    : [
+        ["Privacy policy", "/privacy"],
+        ["Terms & conditions", "/terms"],
+        ["Guidelines", "/guidelines"],
+        ["Cookie policy", "/cookies"],
+      ];
 
   return (
     <div className="public-layout">
@@ -193,20 +214,12 @@ export function PublicLayout() {
                 ["Report an issue", "/contact"],
               ],
             ],
-            [
-              "Legal",
-              [
-                ["Privacy policy", "/privacy"],
-                ["Terms & conditions", "/terms"],
-                ["Guidelines", "/guidelines"],
-                ["Cookie policy", "/cookies"],
-              ],
-            ],
+            ["Legal", legalFooterItems],
           ].map(([title, items]) => (
             <div key={title}>
               <h4>{title}</h4>
               {items.map(([label, url]) => (
-                <Link key={label} to={url}>
+                <Link key={`${url}-${label}`} to={url}>
                   {label}
                 </Link>
               ))}
@@ -215,12 +228,7 @@ export function PublicLayout() {
         </div>
         <div className="footer-bottom">
           <span>
-            © {new Date().getFullYear()}{" "}
-            {settings.brand?.name &&
-            settings.brand.name !== "Keep in Touch" &&
-            settings.brand.name !== "Kint"
-              ? settings.brand.name
-              : "Kit"}
+            © {new Date().getFullYear()} {settings.brand?.name?.trim() || "Kit"}
           </span>
           <span>
             <Globe2 size={15} /> Warm, structured connection
@@ -768,65 +776,22 @@ export function Contact() {
 export function Help() {
   const configured = useSelector((state) => state.settings.faq);
   const [articles, setArticles] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   useEffect(() => {
-    request("get", "/public/articles").then(setArticles).catch(showError);
+    request("get", "/public/articles")
+      .then(setArticles)
+      .catch(showError)
+      .finally(() => setLoading(false));
   }, []);
-  const defaults = (
+  const faqItems = (
     configured?.map(({ question, answer }) => [question, answer]) || faq
   ).map(([title, body]) => ({
     title,
     body,
-    category: "Getting started",
+    category: "FAQ",
   }));
-  defaults.push(
-    {
-      category: "Account and registration",
-      title: "I haven't received my verification code",
-      body: "Check your spam folder and the address you entered. Wait 60 seconds before resending. Codes expire after five minutes.",
-    },
-    {
-      category: "Messaging",
-      title: "How do I edit or delete a message?",
-      body: "Open the message actions menu to edit your own text, remove a message for yourself or delete your own message for everyone.",
-    },
-    {
-      category: "Voice and video calls",
-      title: "Why can't I connect a call?",
-      body: "Check microphone and camera permissions, network connectivity, and whether your connection is available. Some networks require TURN relay connectivity.",
-    },
-    {
-      category: "Media sharing",
-      title: "Which files can I share?",
-      body: "Use the attachment button to share supported pictures, videos, audio and PDF, text or modern Office documents. Upload limits depend on platform configuration.",
-    },
-    {
-      category: "Connections and invitations",
-      title: "How do I invite a friend?",
-      body: "Open Connections and select Invite a friend. Copy or share the invitation link. Your friend reviews the invitation after verifying their account.",
-    },
-    {
-      category: "Groups",
-      title: "How do I manage a group?",
-      body: "Open the conversation details panel to view members and group settings. Administrators can manage members and permissions.",
-    },
-    {
-      category: "Privacy and security",
-      title: "How can I revoke an active device?",
-      body: "In Settings, open Sessions to review your login sessions and revoke devices you no longer use.",
-    },
-    {
-      category: "PWA installation",
-      title: "Where can I install the application?",
-      body: "Use Install app where supported, or consult the device-specific instructions on the installation page.",
-    },
-    {
-      category: "Troubleshooting",
-      title: "What can I do when I am offline?",
-      body: "Reconnect to the internet to send messages and make calls. The installed app can load its saved interface while offline.",
-    },
-  );
-  const filtered = [...defaults, ...articles].filter((row) =>
+  const filtered = [...articles, ...faqItems].filter((row) =>
     `${row.title} ${row.body} ${row.category}`
       .toLowerCase()
       .includes(query.toLowerCase()),
@@ -846,19 +811,23 @@ export function Help() {
           aria-label="Search help articles"
         />
       </div>
-      <div className="faq-list">
-        {filtered.map((row, i) => (
-          <details key={row._id || i}>
-            <summary>
-              {row.title}
-              <ChevronDown size={18} />
-            </summary>
-            <p className="muted">{row.category}</p>
-            <p>{row.body}</p>
-          </details>
-        ))}
-        {!filtered.length && <p>No matching articles.</p>}
-      </div>
+      {loading ? (
+        <Busy />
+      ) : (
+        <div className="faq-list">
+          {filtered.map((row, i) => (
+            <details key={row._id || `faq-${i}`}>
+              <summary>
+                {row.title}
+                <ChevronDown size={18} />
+              </summary>
+              <p className="muted">{row.category}</p>
+              <MarkdownView content={row.body} />
+            </details>
+          ))}
+          {!filtered.length && <p>No matching articles.</p>}
+        </div>
+      )}
       <Link to="/contact" className="text-link">
         Contact support <ArrowRight size={16} />
       </Link>
@@ -977,26 +946,80 @@ const policies = {
   ],
 };
 
-export function PolicyPage({ slug }) {
+export function PolicyPage({ slug: propSlug }) {
+  const params = useParams();
+  const slug = propSlug || params.slug || "";
   const [policy, setPolicy] = useState(null);
+  const [loading, setLoading] = useState(slug !== "deletion");
+  const [notFound, setNotFound] = useState(false);
+
   useEffect(() => {
-    if (slug !== "deletion")
-      request("get", `/public/policy/${slug}`)
-        .then(setPolicy)
-        .catch(() => {});
+    let active = true;
+    if (!slug || slug === "deletion") {
+      setLoading(false);
+      setPolicy(null);
+      setNotFound(false);
+      return () => {
+        active = false;
+      };
+    }
+    setLoading(true);
+    setNotFound(false);
+    request("get", `/public/policy/${slug}`)
+      .then((res) => {
+        if (!active) return;
+        setPolicy(res);
+        setNotFound(!res);
+      })
+      .catch(() => {
+        if (!active) return;
+        setPolicy(null);
+        setNotFound(true);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [slug]);
-  const [title, body] = policies[slug];
+
+  if (slug === "deletion") {
+    const [title, body] = policies.deletion;
+    return (
+      <main className="wrap content-page legal-page">
+        <PageIntro title={title} description="Account deletion instructions" />
+        <p>{body}</p>
+      </main>
+    );
+  }
+  if (loading) {
+    return (
+      <main className="wrap content-page legal-page">
+        <Busy />
+      </main>
+    );
+  }
+  if (notFound || !policy) {
+    return (
+      <main className="wrap content-page legal-page">
+        <PageIntro
+          title="Legal page unavailable"
+          description="This document is not published or has been removed."
+        />
+        <Link to="/" className="text-link">
+          Back to home <ArrowRight size={16} />
+        </Link>
+      </main>
+    );
+  }
   return (
     <main className="wrap content-page legal-page">
       <PageIntro
-        title={policy?.title || title}
-        description={
-          policy
-            ? `Effective ${new Date(policy.effectiveAt).toLocaleDateString()}`
-            : "Draft for review before public deployment"
-        }
+        title={policy.title}
+        description={`Effective ${new Date(policy.effectiveAt).toLocaleDateString()} • Version ${policy.version || 1}`}
       />
-      <p>{policy?.body || body}</p>
+      <MarkdownView content={policy.body} />
     </main>
   );
 }

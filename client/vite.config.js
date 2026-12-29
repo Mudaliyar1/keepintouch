@@ -36,6 +36,7 @@ const customLogger = {
 const apiProxy = (ws = false) => ({
   target: apiTarget,
   changeOrigin: true,
+  xfwd: true,
   ws,
   configure: (proxy) => {
     proxy.on("error", (err, _req, res) => {

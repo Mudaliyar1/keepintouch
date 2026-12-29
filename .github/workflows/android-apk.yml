@@ -50,6 +50,11 @@ jobs:
           fi
           echo "origin=$ORIGIN" >> "$GITHUB_OUTPUT"
 
+      - name: Sync Admin brand logo & icons for PWA/APK
+        env:
+          KIT_SERVER_ORIGIN: ${{ steps.server_origin.outputs.origin }}
+        run: node client/scripts/sync-brand-icons.mjs
+
       - name: Build web bundle for Android APK
         env:
           VITE_SERVER_ORIGIN: ${{ steps.server_origin.outputs.origin }}

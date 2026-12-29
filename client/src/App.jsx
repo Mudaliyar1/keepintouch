@@ -53,6 +53,7 @@ const AdminModule = lazy(() =>
 );
 import {
   clearSession,
+  getApiOrigin,
   isNativeAndroidApp,
   isPwaStandalone,
   profile,
@@ -123,6 +124,7 @@ function ServiceWorker() {
       navigator.standalone === true,
   );
   useEffect(() => {
+    document.documentElement.classList.toggle("is-pwa-standalone", Boolean(pwa));
     const viewport = document.querySelector('meta[name="viewport"]');
     const original = viewport?.content;
     if (pwa && viewport) {
@@ -130,8 +132,15 @@ function ServiceWorker() {
     }
     const editable = (target) => target instanceof Element &&
       Boolean(target.closest("input, textarea, [contenteditable='true'], [contenteditable='']"));
+    const allowAdminWebsiteSelection = (target) =>
+      !pwa &&
+      !nativeApp &&
+      target instanceof Element &&
+      Boolean(target.closest(".admin-layout.admin-text-select"));
     const restrict = (event) => {
-      if (!editable(event.target)) event.preventDefault();
+      if (!editable(event.target) && !allowAdminWebsiteSelection(event.target)) {
+        event.preventDefault();
+      }
     };
     document.addEventListener("selectstart", restrict);
     document.addEventListener("copy", restrict);
@@ -142,7 +151,7 @@ function ServiceWorker() {
       document.removeEventListener("copy", restrict);
       document.removeEventListener("cut", restrict);
     };
-  }, [pwa]);
+  }, [pwa, nativeApp]);
   useEffect(() => {
     const change = () => setOnline(navigator.onLine);
     const mode = window.matchMedia("(display-mode: standalone)");
@@ -525,12 +534,7 @@ function Runtime() {
       "/privacy": "Privacy policy",
       "/terms": "Terms and conditions",
     };
-    const name =
-      settings.brand?.name &&
-      settings.brand.name !== "Keep in Touch" &&
-      settings.brand.name !== "Kint"
-        ? settings.brand.name
-        : "Kit";
+    const name = settings.brand?.name?.trim() || "Kit";
     const page = location.pathname.startsWith("/app/chats")
       ? "Messages"
       : location.pathname
@@ -564,8 +568,28 @@ function Runtime() {
       document.head.append(canonical);
     }
     canonical.href = window.location.origin + location.pathname;
-    document.querySelector('link[rel="icon"]').href =
-      settings.brand?.favicon || "/mark.svg";
+    const brandLogo = settings.brand?.logo || settings.brand?.favicon || "";
+    const hasCustomLogo = Boolean(brandLogo && brandLogo !== "/mark.svg");
+    const baseOrigin = getApiOrigin();
+    const logoTag = hasCustomLogo
+      ? encodeURIComponent(brandLogo.slice(-24))
+      : "default";
+    const iconEl = document.querySelector('link[rel="icon"]');
+    if (iconEl) {
+      iconEl.removeAttribute("type");
+      iconEl.href = hasCustomLogo
+        ? `${baseOrigin}/api/public/brand-icon/64?favicon=1&v=${logoTag}`
+        : "/mark.svg";
+    }
+    let appleIcon = document.querySelector('link[rel="apple-touch-icon"]');
+    if (!appleIcon) {
+      appleIcon = document.createElement("link");
+      appleIcon.rel = "apple-touch-icon";
+      document.head.append(appleIcon);
+    }
+    appleIcon.href = hasCustomLogo
+      ? `${baseOrigin}/api/public/brand-icon/192?v=${logoTag}`
+      : "/icon-192.png";
     let robots = document.querySelector('meta[name="robots"]');
     if (!robots) {
       robots = document.createElement("meta");
@@ -625,6 +649,7 @@ export default function App() {
                   />
                 ),
               )}
+              <Route path="legal/:slug" element={<PolicyPage />} />
             </Route>
             {["login", "register", "verify", "forgot", "reset"].map((mode) => (
               <Route

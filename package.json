@@ -11,7 +11,8 @@
     "build": "npm run build -w client",
     "start": "npm start -w server",
     "test": "npm test -w server",
-    "admin:create": "npm run admin:create -w server"
+    "admin:create": "npm run admin:create -w server",
+    "brand:sync": "node client/scripts/sync-brand-icons.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

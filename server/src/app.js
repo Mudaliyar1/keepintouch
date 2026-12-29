@@ -13,7 +13,11 @@ import { userRouter } from "./routes/users.js";
 import { chatRouter } from "./routes/chat.js";
 import { mediaRouter } from "./routes/media.js";
 import { callRouter } from "./routes/calls.js";
-import { adminRouter, publicRouter } from "./routes/admin.js";
+import {
+  adminRouter,
+  buildDynamicManifest,
+  publicRouter,
+} from "./routes/admin.js";
 import { Setting } from "./models.js";
 import mongoose from "mongoose";
 
@@ -31,6 +35,7 @@ app.use(
           "'self'",
           "data:",
           "blob:",
+          "https:",
           "https://res.cloudinary.com",
           "https://api.cloudinary.com",
         ],
@@ -117,7 +122,7 @@ app.get("/sitemap.xml", (req, res) => {
 });
 app.use(
   "/api/public",
-  rateLimit({ windowMs: 60_000, limit: 30 }),
+  rateLimit({ windowMs: 60_000, limit: 180 }),
   publicRouter,
 );
 app.use("/api/auth", authRouter);
@@ -137,6 +142,12 @@ app.use("/api/calls", callRouter);
 app.use("/api", (req, res) =>
   res.status(404).json({ error: "Endpoint not found" }),
 );
+app.get("/manifest.webmanifest", async (_req, res) => {
+  const manifest = await buildDynamicManifest();
+  res.set("Content-Type", "application/manifest+json; charset=utf-8");
+  res.set("Cache-Control", "no-cache");
+  res.json(manifest);
+});
 if (env.NODE_ENV !== "test") {
   const dist = fileURLToPath(new URL("../../client/dist", import.meta.url));
   if (fs.existsSync(path.join(dist, "index.html"))) {

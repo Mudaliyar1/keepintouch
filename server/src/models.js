@@ -301,15 +301,18 @@ export const EmailLog = model("EmailLog", {
 });
 export const Audit = model("Audit", {
   actor: id("User"),
+  category: { type: String, default: "admin" },
   action: String,
   target: String,
   reason: String,
+  ip: { type: String, default: "" },
 });
 export const Setting = model("Setting", {
   key: { type: String, unique: true },
   value: Schema.Types.Mixed,
 });
 export const Inquiry = model("Inquiry", {
+  reference: { type: String, unique: true, sparse: true },
   name: String,
   email: String,
   subject: String,
@@ -333,6 +336,7 @@ export const Policy = model(
     body: String,
     effectiveAt: Date,
     version: Number,
+    published: { type: Boolean, default: true },
   },
   [[{ slug: 1, version: 1 }, { unique: true }]],
 );
